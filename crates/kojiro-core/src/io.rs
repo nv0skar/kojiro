@@ -66,10 +66,18 @@ pub fn from_markdown(src: &str) -> Option<Chat> {
             }
         }
     }
+    // No `id`: derive one from title + first message, so re-importing the same file yields the
+    // same chat and message ids (merge instead of duplicating messages).
+    if field("id").and_then(|i| i.parse::<Uuid>().ok()).is_none() {
+        let first = turns.first().map(|(_, t)| t.trim()).unwrap_or_default();
+        chat.id = Uuid::new_v5(&Uuid::NAMESPACE_OID, format!("kojiro-md\n{}\n{first}", chat.title).as_bytes());
+    }
     let n = turns.len().max(1) as u64;
     let (t0, t1) = (created.unwrap_or(0), updated.or(created).unwrap_or(0));
     for (i, (role, text)) in turns.into_iter().enumerate() {
-        let id = chat.push(chat.head, role, text.trim().to_string(), vec![], None);
+        let text = text.trim().to_string();
+        let mid = stable_msg_id(chat.id, i, role, &text);
+        let id = chat.push_with_id(mid, chat.head, role, text, vec![], None);
         // Spread timestamps across the conversation so ordering survives.
         if let Some(m) = chat.msgs.iter_mut().find(|m| m.id == id) {
             m.created = t0 + (t1.saturating_sub(t0)) * i as u64 / n;
@@ -82,6 +90,74 @@ pub fn from_markdown(src: &str) -> Option<Chat> {
 pub fn file_name(chat: &Chat) -> String {
     let date = Timestamp::from_second(chat.updated as i64).map_or_else(|_| "0000-00-00".into(), |t| t.strftime("%Y-%m-%d").to_string());
     format!("{date}_{}_{}.md", slug(&chat.title), &chat.id.to_string()[..8])
+}
+
+/// Message id that is the same every time the same message of the same chat is imported, so
+/// re-imports merge instead of duplicating.
+pub fn stable_msg_id(chat: Uuid, index: usize, role: Role, text: &str) -> Uuid {
+    let tag = if role == Role::User { "u" } else { "a" };
+    Uuid::new_v5(&chat, format!("{index}:{tag}:{text}").as_bytes())
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MergeStats {
+    pub added: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+}
+
+impl std::fmt::Display for MergeStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} new · {} updated · {} unchanged", self.added, self.updated, self.unchanged)
+    }
+}
+
+/// Fingerprint for chats imported without a matching id: same title and same first message.
+fn fingerprint(c: &Chat) -> (String, String) {
+    let first = c.thread().into_iter().next().map(|m| m.text.trim().to_string()).unwrap_or_default();
+    (c.title.trim().to_lowercase(), first)
+}
+
+/// Merge `incoming` into `existing`, returning the chats that changed (to be saved) and stats.
+///
+/// - Same id, or same title + first message: messages are unioned by id (nothing is lost, new
+///   messages are added); title / folder / pinned / head follow whichever side is newer.
+/// - Otherwise the chat is new.
+pub fn merge(existing: &[Chat], incoming: Vec<Chat>) -> (Vec<Chat>, MergeStats) {
+    let mut st = MergeStats::default();
+    let mut out: Vec<Chat> = vec![];
+    for inc in incoming {
+        let base = existing
+            .iter()
+            .chain(out.iter())
+            .find(|c| c.id == inc.id)
+            .or_else(|| existing.iter().find(|c| fingerprint(c) == fingerprint(&inc)))
+            .cloned();
+        let Some(mut cur) = base else {
+            st.added += 1;
+            out.retain(|c| c.id != inc.id);
+            out.push(inc);
+            continue;
+        };
+        let before = (cur.msgs.len(), cur.title.clone(), cur.folder.clone(), cur.pinned, cur.head);
+        let known: std::collections::HashSet<Uuid> = cur.msgs.iter().map(|m| m.id).collect();
+        cur.msgs.extend(inc.msgs.iter().filter(|m| !known.contains(&m.id)).cloned());
+        if inc.updated > cur.updated {
+            (cur.title, cur.folder, cur.pinned, cur.updated) = (inc.title.clone(), inc.folder.clone(), inc.pinned, inc.updated);
+            if inc.head.is_some() {
+                cur.head = inc.head;
+            }
+        }
+        cur.msgs.sort_by_key(|m| m.created);
+        if (cur.msgs.len(), cur.title.clone(), cur.folder.clone(), cur.pinned, cur.head) == before {
+            st.unchanged += 1;
+        } else {
+            st.updated += 1;
+            out.retain(|c| c.id != cur.id);
+            out.push(cur);
+        }
+    }
+    (out, st)
 }
 
 /// Writes each chat as `<dir>/<date>_<slug>_<id8>.md`. Returns how many were written.
@@ -146,4 +222,14 @@ mod tests {
         let with_fm = paths.iter().filter(|p| std::fs::read_to_string(p).is_ok_and(|s| s.starts_with("---\n"))).count();
         assert_eq!(chats.len(), with_fm);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn md_without_id_reimports_cleanly() {
+    let src = "---\ntitle: \"t\"\n---\n\n# t\n\n## User\n\nhi\n\n## Assistant\n\nhello\n";
+    let (a, b) = (from_markdown(src).unwrap(), from_markdown(src).unwrap());
+    assert_eq!(a.id, b.id);
+    let (changed, st) = merge(&[a], vec![b]);
+    assert!(changed.is_empty(), "{st}");
 }

@@ -80,6 +80,35 @@ pub struct Turn {
     pub transcript: String,
     pub latest: String,
     pub tx: mpsc::UnboundedSender<Ev>,
+    /// Slash commands: run in the chat's session but don't advance what the session has "seen",
+    /// so the next real turn still reuses it (and settings like /model stick).
+    pub ephemeral: bool,
+}
+
+impl Turn {
+    /// The next turn for `chat`'s current branch (its last user message), or None if there is none.
+    pub fn for_chat(chat: &crate::store::Chat, tx: mpsc::UnboundedSender<Ev>) -> Option<Self> {
+        use crate::store::Role;
+        let thread = chat.thread();
+        let users: Vec<_> = thread.iter().filter(|m| m.role == Role::User).collect();
+        let last = users.last()?;
+        Some(Self {
+            chat: chat.id,
+            prev_user: users.len().checked_sub(2).map(|i| users[i].id),
+            head: last.id,
+            transcript: crate::llm::transcript(chat),
+            latest: crate::llm::flat_text(chat, last),
+            tx,
+            ephemeral: false,
+        })
+    }
+
+    /// A slash command for `chat`'s session (output isn't part of the conversation).
+    pub fn command(chat: &crate::store::Chat, text: String, tx: mpsc::UnboundedSender<Ev>) -> Self {
+        use crate::store::Role;
+        let prev_user = chat.thread().iter().rev().find(|m| m.role == Role::User).map(|m| m.id);
+        Self { chat: chat.id, prev_user, head: uuid::Uuid::new_v4(), transcript: crate::llm::transcript(chat), latest: text, tx, ephemeral: true }
+    }
 }
 
 enum Req {
@@ -118,17 +147,40 @@ impl Acp {
 
     /// Spawn the agent on `rt` and keep the connection open until the handle is dropped.
     /// `key` identifies the configuration (command + cwd + sandbox) so changes trigger a respawn.
-    pub fn spawn(rt: &tokio::runtime::Runtime, name: &str, command: &str, cwd: Option<&std::path::Path>, sandbox: bool, mcp: &BTreeMap<String, String>) -> Self {
-        let cwd = cwd.map(std::path::Path::to_path_buf).unwrap_or_else(|| {
-            if sandbox {
-                let slug: String = name.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
-                std::env::temp_dir().join("kojiro-agent").join(slug)
-            } else {
-                dirs::home_dir().unwrap_or_default()
-            }
-        });
+    /// Identity of the connection a provider needs (None for non-agent providers); a change means
+    /// the existing connection must be replaced.
+    pub fn key_for(p: &crate::store::Provider) -> Option<String> {
+        use crate::store::Backend;
+        match &p.backend {
+            Backend::Acp { command, cwd, sandbox } => Some(format!("{command}|{}|{sandbox}", work_dir(&p.name, cwd.as_deref(), *sandbox).display())),
+            Backend::AcpWs { url, .. } => Some(format!("ws|{url}")),
+            Backend::Openai { .. } => None,
+        }
+    }
+
+    /// Start the connection a provider needs (stdio agent or WebSocket), if it is an agent.
+    pub fn for_provider(rt: &tokio::runtime::Handle, p: &crate::store::Provider, mcp: &BTreeMap<String, String>) -> Option<Self> {
+        use crate::store::Backend;
+        match &p.backend {
+            Backend::Acp { command, cwd, sandbox } => Some(Self::spawn(rt, &p.name, command, cwd.as_deref(), *sandbox, mcp)),
+            Backend::AcpWs { url, token } => Some(Self::connect_ws(rt, url, token.as_deref(), mcp)),
+            Backend::Openai { .. } => None,
+        }
+    }
+
+    /// Connect to an ACP agent over WebSocket (e.g. `kj bridge` on another machine).
+    pub fn connect_ws(rt: &tokio::runtime::Handle, url: &str, token: Option<&str>, mcp: &BTreeMap<String, String>) -> Self {
+        Self::start(rt, format!("ws|{url}"), Endpoint::Ws { url: url.into(), token: token.map(Into::into) }, dirs::home_dir().unwrap_or_default(), mcp)
+    }
+
+    pub fn spawn(rt: &tokio::runtime::Handle, name: &str, command: &str, cwd: Option<&std::path::Path>, sandbox: bool, mcp: &BTreeMap<String, String>) -> Self {
+        let cwd = work_dir(name, cwd, sandbox);
         std::fs::create_dir_all(&cwd).ok();
         let run_cmd = if sandbox { sandboxed(command, &cwd) } else { command.to_string() };
+        Self::start(rt, format!("{command}|{}|{sandbox}", cwd.display()), Endpoint::Stdio(run_cmd), cwd, mcp)
+    }
+
+    fn start(rt: &tokio::runtime::Handle, key: String, endpoint: Endpoint, cwd: std::path::PathBuf, mcp: &BTreeMap<String, String>) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let (st_tx, st_rx) = watch::channel(AgentState::default());
         let mcp: Vec<McpServer> = mcp
@@ -141,20 +193,20 @@ impl Acp {
         let st = st_tx.clone();
         let cwd2 = cwd.clone();
         rt.spawn(async move {
-            if let Err(e) = run(&run_cmd, cwd2, mcp, rx, st_tx).await {
+            if let Err(e) = run(endpoint, cwd2, mcp, rx, st_tx).await {
                 st.send_modify(|s| {
                     s.connected = false;
                     s.error = Some(format!("{e:#}"));
                 });
             }
         });
-        Self { command: format!("{command}|{}|{sandbox}", cwd.display()), tx, state: st_rx }
+        Self { command: key, tx, state: st_rx }
     }
 }
 
 /// Wrap `command` in `sandbox-exec` with a profile that confines writes to `cwd`, temp dirs and
 /// the agent's own config. The profile is written next to kojiro's data.
-fn sandboxed(command: &str, cwd: &std::path::Path) -> String {
+pub(crate) fn sandboxed(command: &str, cwd: &std::path::Path) -> String {
     let home = dirs::home_dir().unwrap_or_default();
     let tmp = std::env::temp_dir();
     let q = |p: &std::path::Path| format!("{:?}", p.canonicalize().unwrap_or_else(|_| p.to_path_buf()).display().to_string());
@@ -172,6 +224,32 @@ fn sandboxed(command: &str, cwd: &std::path::Path) -> String {
 
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Session working directory: explicit, else a per-provider scratch dir when sandboxed, else $HOME.
+pub fn work_dir(name: &str, cwd: Option<&std::path::Path>, sandbox: bool) -> std::path::PathBuf {
+    cwd.map(std::path::Path::to_path_buf).unwrap_or_else(|| {
+        if sandbox {
+            let slug: String = name.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+            std::env::temp_dir().join("kojiro-agent").join(slug)
+        } else {
+            dirs::home_dir().unwrap_or_default()
+        }
+    })
+}
+
+/// Run one assistant turn for `chat`'s current branch: through `agent` when the provider is an
+/// ACP agent, else the OpenAI-compatible client. Events arrive on `tx`, ending with `Ev::Done`.
+pub async fn reply(set: &crate::store::Settings, chat: &crate::store::Chat, agent: Option<&Acp>, image: bool, effort: Option<&'static str>, tx: mpsc::UnboundedSender<Ev>) {
+    match agent {
+        Some(a) => match Turn::for_chat(chat, tx.clone()) {
+            Some(t) => a.prompt(t),
+            None => {
+                tx.send(Ev::Done(Err(anyhow::anyhow!("nothing to send")))).ok();
+            }
+        },
+        None => crate::llm::run(set.clone(), chat.clone(), image, effort, tx).await,
+    }
 }
 
 /// session id → the sender of the prompt currently streaming on it.
@@ -233,8 +311,28 @@ fn apply_update(s: &mut AgentState, u: &SessionUpdate) {
     }
 }
 
-async fn run(command: &str, cwd: std::path::PathBuf, mcp: Vec<McpServer>, mut rx: mpsc::UnboundedReceiver<Req>, state: watch::Sender<AgentState>) -> anyhow::Result<()> {
-    let agent: AcpAgent = command.parse()?;
+/// Where the agent lives: a local stdio process, or an ACP endpoint over WebSocket.
+#[derive(Clone, Debug)]
+pub enum Endpoint {
+    Stdio(String),
+    Ws { url: String, token: Option<String> },
+}
+
+async fn run(endpoint: Endpoint, cwd: std::path::PathBuf, mcp: Vec<McpServer>, rx: mpsc::UnboundedReceiver<Req>, state: watch::Sender<AgentState>) -> anyhow::Result<()> {
+    match endpoint {
+        Endpoint::Stdio(cmd) => session(cmd.parse::<AcpAgent>()?, cwd, mcp, rx, state).await,
+        Endpoint::Ws { url, token } => session(crate::ws::connect(&url, token.as_deref()).await?, cwd, mcp, rx, state).await,
+    }
+}
+
+/// The session loop over any ACP transport (stdio process or WebSocket lines).
+async fn session(
+    agent: impl agent_client_protocol::ConnectTo<agent_client_protocol::Client> + 'static,
+    cwd: std::path::PathBuf,
+    mcp: Vec<McpServer>,
+    mut rx: mpsc::UnboundedReceiver<Req>,
+    state: watch::Sender<AgentState>,
+) -> anyhow::Result<()> {
     let router: Router = Default::default();
     let (r1, s1) = (router.clone(), state.clone());
     agent_client_protocol::Client
@@ -289,8 +387,11 @@ async fn run(command: &str, cwd: std::path::PathBuf, mcp: Vec<McpServer>, mut rx
                 s.version = info["version"].as_str().unwrap_or_default().into();
             });
 
-            // chat → (session, last message the session has seen)
-            let mut sessions: HashMap<Uuid, (SessionId, Uuid)> = HashMap::new();
+            // One live session per branch tip: last message a session has seen → session. Message
+            // ids are unique across chats, so switching back to a branch resumes its session
+            // instead of replaying the transcript. `active`: chat → session of its running turn.
+            let mut branches: HashMap<Uuid, SessionId> = HashMap::new();
+            let mut active: HashMap<Uuid, SessionId> = HashMap::new();
             let (mut want_mode, mut want_config): (Option<String>, BTreeMap<String, Value>) = (None, BTreeMap::new());
 
             let new_session = async |cx: &ConnectionTo<Agent>, want_mode: &Option<String>, want_config: &BTreeMap<String, Value>| -> Result<SessionId, agent_client_protocol::Error> {
@@ -318,21 +419,39 @@ async fn run(command: &str, cwd: std::path::PathBuf, mcp: Vec<McpServer>, mut rx
             let mut spare = Some(warm.clone());
             let mut last_session = Some(warm);
 
+            // Every distinct live session (mode/config changes apply to all of them).
+            fn live(b: &HashMap<Uuid, SessionId>, a: &HashMap<Uuid, SessionId>, last: &Option<SessionId>) -> Vec<SessionId> {
+                let mut v: Vec<SessionId> = b.values().chain(a.values()).chain(last).cloned().collect();
+                v.sort_by_key(|s| serde_json::to_string(s).unwrap_or_default());
+                v.dedup();
+                v
+            }
+
             while let Some(req) = rx.recv().await {
                 match req {
                     Req::Prompt(t) => {
-                        let reuse = sessions.get(&t.chat).filter(|(_, seen)| Some(*seen) == t.prev_user).map(|(s, _)| s.clone());
-                        let (sid, text) = match reuse {
-                            Some(s) => (s, t.latest.clone()),
-                            None => {
-                                let s = match spare.take() {
-                                    Some(s) => s,
-                                    None => new_session(&cx, &want_mode, &want_config).await?,
-                                };
-                                (s, t.transcript.clone())
-                            }
+                        // Branch tip this turn continues from (nil: the chat's first message).
+                        let tip = t.prev_user.unwrap_or(Uuid::nil());
+                        let reuse = branches.remove(&tip);
+                        let fresh = reuse.is_none();
+                        let sid = match reuse {
+                            Some(s) => s,
+                            None => match spare.take() {
+                                Some(s) => s,
+                                None => new_session(&cx, &want_mode, &want_config).await?,
+                            },
                         };
-                        sessions.insert(t.chat, (sid.clone(), t.head));
+                        // A fresh session is primed with the branch's transcript; commands are
+                        // always sent verbatim (the agent must see `/cmd` as the whole prompt).
+                        let text = if fresh && !t.ephemeral { t.transcript.clone() } else { t.latest.clone() };
+                        if !t.ephemeral {
+                            branches.insert(t.head, sid.clone());
+                        } else if !fresh || t.prev_user.is_none() {
+                            // Same tip afterwards; settings like /model stick for the next turn.
+                            // (A fresh session for a chat with history lacks that history: drop it.)
+                            branches.insert(tip, sid.clone());
+                        }
+                        active.insert(t.chat, sid.clone());
                         last_session = Some(sid.clone());
                         let key = serde_json::to_value(&sid).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
                         router.lock().unwrap().insert(key.clone(), t.tx.clone());
@@ -347,14 +466,14 @@ async fn run(command: &str, cwd: std::path::PathBuf, mcp: Vec<McpServer>, mut rx
                     Req::SetMode(m) => {
                         want_mode = Some(m.clone());
                         state.send_modify(|s| s.mode = Some(m.clone()));
-                        for sid in sessions.values().map(|(s, _)| s.clone()).chain(last_session.clone()) {
+                        for sid in live(&branches, &active, &last_session) {
                             cx.send_request(SetSessionModeRequest::new(sid, m.clone())).block_task().await.ok();
                         }
                     }
                     Req::SetConfig(id, v) => {
                         want_config.insert(id.clone(), v.clone());
                         if let Ok(val) = serde_json::from_value::<SessionConfigOptionValue>(serde_json::json!({ "value": v })) {
-                            for sid in sessions.values().map(|(s, _)| s.clone()).chain(last_session.clone()) {
+                            for sid in live(&branches, &active, &last_session) {
                                 // The agent answers with the updated option list; keep it as the source of truth.
                                 if let Ok(r) = cx.send_request(SetSessionConfigOptionRequest::new(sid, id.clone(), val.clone())).block_task().await {
                                     let cfg = serde_json::to_value(&r).unwrap_or_default();
@@ -364,7 +483,7 @@ async fn run(command: &str, cwd: std::path::PathBuf, mcp: Vec<McpServer>, mut rx
                         }
                     }
                     Req::Cancel(chat) => {
-                        if let Some((sid, _)) = sessions.get(&chat) {
+                        if let Some(sid) = active.get(&chat) {
                             cx.send_notification(CancelNotification::new(sid.clone())).ok();
                         }
                     }
@@ -383,7 +502,7 @@ mod probe {
     fn exposes_state() {
         crate::adopt_login_path(); // exercise the Finder-launch PATH fix
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let acp = super::Acp::spawn(&rt, "probe", &std::env::var("KOJIRO_ACP").unwrap(), None, std::env::var("KOJIRO_SANDBOX").is_ok(), &Default::default());
+        let acp = super::Acp::spawn(rt.handle(), "probe", &std::env::var("KOJIRO_ACP").unwrap(), None, std::env::var("KOJIRO_SANDBOX").is_ok(), &Default::default());
         rt.block_on(async {
             let mut st = acp.state.clone();
             let _ = tokio::time::timeout(std::time::Duration::from_secs(20), async {
@@ -406,7 +525,7 @@ mod probe {
             let chat = uuid::Uuid::new_v4();
             for (i, (parent, head)) in [(None, uuid::Uuid::new_v4())].into_iter().enumerate() {
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                acp.prompt(super::Turn { chat, prev_user: parent, head, transcript: "Reply with just: one".into(), latest: "Reply with just: one".into(), tx });
+                acp.prompt(super::Turn { chat, prev_user: parent, head, transcript: "Reply with just: one".into(), latest: "Reply with just: one".into(), tx, ephemeral: false });
                 while let Some(ev) = rx.recv().await {
                     match ev {
                         crate::llm::Ev::Delta(d) => print!("{d}"),
@@ -415,7 +534,7 @@ mod probe {
                     }
                 }
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                acp.prompt(super::Turn { chat, prev_user: Some(head), head: uuid::Uuid::new_v4(), transcript: "?".into(), latest: "Now reply with just: two".into(), tx });
+                acp.prompt(super::Turn { chat, prev_user: Some(head), head: uuid::Uuid::new_v4(), transcript: "?".into(), latest: "Now reply with just: two".into(), tx, ephemeral: false });
                 while let Some(ev) = rx.recv().await {
                     match ev {
                         crate::llm::Ev::Delta(d) => print!("{d}"),
@@ -426,4 +545,28 @@ mod probe {
             }
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "spawns a real agent (KOJIRO_ACP); runs KOJIRO_CMD (default /context) in an empty chat"]
+fn slash_command() {
+    crate::adopt_login_path();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let acp = Acp::spawn(rt.handle(), "probe", &std::env::var("KOJIRO_ACP").unwrap(), None, true, &Default::default());
+    rt.block_on(async {
+        let chat = crate::store::Chat::new();
+        let cmd = std::env::var("KOJIRO_CMD").unwrap_or("/context".into());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        acp.prompt(Turn::command(&chat, cmd, tx));
+        let mut out = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                crate::llm::Ev::Delta(d) => out += &d,
+                crate::llm::Ev::Done(r) => { println!("done: {r:?}"); break }
+                _ => {}
+            }
+        }
+        println!("--- output ---\n{}", out.chars().take(1500).collect::<String>());
+    });
 }

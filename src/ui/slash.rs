@@ -15,7 +15,6 @@ use super::Kojiro;
 use crate::{
     acp::ConfigValue,
     skills,
-    store::Backend,
 };
 
 pub struct Item {
@@ -31,12 +30,11 @@ impl Kojiro {
         let Some(q) = text.strip_prefix('/').filter(|q| !q.contains(char::is_whitespace)) else { return vec![] };
         let q = q.to_lowercase();
         let all: Vec<Item> = match self.set.provider().map(|p| &p.backend) {
-            Some(Backend::Acp { .. }) => self.acp_state.commands.iter().map(|c| Item { name: c.name.clone(), description: c.description.clone(), hint: c.hint.clone() }).collect(),
+            Some(b) if b.is_acp() => self.acp_state.commands.iter().map(|c| Item { name: c.name.clone(), description: c.description.clone(), hint: c.hint.clone() }).collect(),
             _ => skills::skills(self.set.skills_dir.as_deref()).into_iter().map(|s| Item { name: s.name, description: s.description, hint: Some("skill".into()) }).collect(),
         };
         let mut v: Vec<Item> = all.into_iter().filter(|i| i.name.to_lowercase().contains(&q)).collect();
         v.sort_by_key(|i| !i.name.to_lowercase().starts_with(&q));
-        v.truncate(8);
         v
     }
 
@@ -83,6 +81,10 @@ impl Kojiro {
         }
         let t = cx.theme().clone();
         let sel = self.slash_sel.min(items.len() - 1);
+        // Every match is reachable; only an 8-row window around the selection is drawn.
+        const ROWS: usize = 8;
+        let total = items.len();
+        let start = sel.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         // Floating popup above the prompt box, painted over the conversation.
         Some(deferred(
             v_flex()
@@ -99,9 +101,15 @@ impl Kojiro {
                 .border_color(t.colors.border)
                 .bg(t.colors.muted)
                 .shadow_lg()
-                .max_h(px(320.))
                 .overflow_hidden()
-                .children(items.into_iter().enumerate().map(|(i, it)| {
+                .on_scroll_wheel(cx.listener(move |v, e: &ScrollWheelEvent, _, cx| {
+                    let dy = f32::from(e.delta.pixel_delta(px(20.)).y);
+                    if dy.abs() >= 1. {
+                        v.slash_sel = if dy < 0. { (v.slash_sel + 1).min(total - 1) } else { v.slash_sel.saturating_sub(1) };
+                        cx.notify();
+                    }
+                }))
+                .children(items.into_iter().enumerate().skip(start).take(ROWS).map(|(i, it)| {
                     let name = it.name.clone();
                     h_flex()
                         .id(("slash", i))
@@ -118,13 +126,21 @@ impl Kojiro {
                         .children(it.hint.map(|h| div().text_size(px(11.)).text_color(t.colors.muted_foreground).child(h)))
                         .on_click(cx.listener(move |v, _, w, cx| v.complete_slash(&name, w, cx)))
                 }))
-                .child(div().px_2().pt_1().text_size(px(11.)).text_color(t.colors.muted_foreground).child("Tab to complete · ↑↓ to choose · Esc to close")),
+                .child(div().px_2().pt_1().text_size(px(11.)).text_color(t.colors.muted_foreground).child(format!("{}/{total}{} · Tab to complete · ↑↓ to choose · Esc to close", sel + 1, if total > ROWS { " (scrolls)" } else { "" }))),
         )
         .with_priority(1)
         .into_any_element())
     }
 
     /// Agent modes / config options (ACP) or prompt presets (OpenAI), as compact dropdowns.
+    fn set_agent_cwd(&mut self, dir: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
+        let mut s = self.set.clone();
+        if let Some(crate::store::Backend::Acp { cwd, .. }) = s.providers.get_mut(s.active).map(|p| &mut p.backend) {
+            *cwd = dir;
+            self.settings_changed(s, cx); // new key → agent respawns in the new directory
+        }
+    }
+
     pub(super) fn agent_controls(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = cx.theme().clone();
         let muted = t.colors.muted_foreground;
@@ -132,8 +148,34 @@ impl Kojiro {
             Button::new(id).ghost().with_size(px(26.)).text_color(muted).child(div().text_size(px(12.)).child(label))
         };
         let mut out = vec![];
+        // Local agent: working directory chip (sandbox writes are confined to it). Picking a
+        // folder saves it on the provider and respawns the agent there; ⌥-click resets it.
+        if let Some(p) = self.set.provider() && let crate::store::Backend::Acp { cwd, sandbox, .. } = &p.backend {
+            let dir = crate::acp::work_dir(&p.name, cwd.as_deref(), *sandbox);
+            let name = dir.file_name().map_or("/".into(), |n| n.to_string_lossy().into_owned());
+            let tip = format!("{} working directory: {}{}\nClick to change · ⌥-click to reset", if *sandbox { "Sandboxed" } else { "Agent" }, dir.display(), if cwd.is_none() { " (default)" } else { "" });
+            out.push(
+                Button::new("acp-cwd").ghost().with_size(px(26.)).text_color(muted).tooltip(tip)
+                    .child(h_flex().gap_1().items_center()
+                        .child(gpui_kit::component::Icon::from(super::sf::sf(if *sandbox { "lock.shield" } else { "folder" })).with_size(px(14.)))
+                        .child(div().text_size(px(12.)).max_w(px(140.)).truncate().child(name)))
+                    .on_click(cx.listener(|v, e: &ClickEvent, _, cx| {
+                        if e.modifiers().alt {
+                            v.set_agent_cwd(None, cx);
+                            return;
+                        }
+                        let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Use as working directory".into()) });
+                        cx.spawn(async move |this, cx| {
+                            let Ok(Ok(Some(mut d))) = rx.await else { return };
+                            this.update(cx, |v, cx| v.set_agent_cwd(d.pop(), cx)).ok();
+                        })
+                        .detach();
+                    }))
+                    .into_any_element(),
+            );
+        }
         match self.set.provider().map(|p| &p.backend) {
-            Some(Backend::Acp { .. }) => {
+            Some(b) if b.is_acp() => {
                 let s = &self.acp_state;
                 if !s.modes.is_empty() {
                     let cur = s.modes.iter().find(|m| Some(&m.id) == s.mode.as_ref()).map_or("Mode".into(), |m| m.name.clone());

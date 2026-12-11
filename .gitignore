@@ -1,1 +1,16 @@
-/target
+**/.DS_Store
+**/*.lock
+**/package-lock.json
+**/pnpm-lock.yaml
+**/*.rs.bk
+**/CHANGELOG.md
+**/TODO.md
+**/.env
+**/.local
+**/.log*
+**/node_modules
+**/target
+**/dist
+**/docs/src/public/auto_api
+**/doc_build
+**/test

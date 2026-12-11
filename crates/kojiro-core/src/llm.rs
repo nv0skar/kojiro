@@ -89,7 +89,7 @@ pub async fn run(set: Settings, chat: Chat, image: bool, effort: Option<&'static
                 }
                 openai(&set, base, key, model, tune, &chat, &tx).await
             }
-            Backend::Acp { .. } => Err(anyhow::anyhow!("ACP providers run through the persistent client")),
+            Backend::Acp { .. } | Backend::AcpWs { .. } => Err(anyhow::anyhow!("ACP providers run through the persistent client")),
         }
     };
     let r = r.await;

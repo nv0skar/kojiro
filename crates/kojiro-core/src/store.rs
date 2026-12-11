@@ -7,9 +7,21 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 /// `~/.local/share/kojiro` on every platform: settings.json, kojiro.db, files/.
+static PLATFORM_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Mobile entry points set the app's sandboxed data folder (Android: internal data path).
+pub fn set_data_dir(p: impl Into<PathBuf>) {
+    PLATFORM_DIR.set(p.into()).ok();
+}
+
+/// Data folder: KOJIRO_DIR (tests/dev) › platform override (mobile) › iOS sandbox
+/// Application Support › `~/.local/share/kojiro` (desktop).
 pub fn dir() -> PathBuf {
-    // KOJIRO_DIR overrides the data folder (tests use a scratch dir, never the real one).
-    let d = std::env::var_os("KOJIRO_DIR").map(PathBuf::from).unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| ".".into()).join(".local/share/kojiro"));
+    let home = || dirs::home_dir().unwrap_or_else(|| ".".into());
+    let d = std::env::var_os("KOJIRO_DIR")
+        .map(PathBuf::from)
+        .or_else(|| PLATFORM_DIR.get().cloned())
+        .unwrap_or_else(|| if cfg!(target_os = "ios") { home().join("Library/Application Support/kojiro") } else { home().join(".local/share/kojiro") });
     fs::create_dir_all(d.join("files")).ok();
     d
 }
@@ -54,6 +66,20 @@ pub enum Backend {
         #[serde(default)]
         sandbox: bool,
     },
+    /// An ACP agent reachable over WebSocket (e.g. `kj bridge` on another machine). The only
+    /// agent kind available on iOS, which can't spawn processes.
+    AcpWs {
+        url: String,
+        #[serde(default)]
+        token: Option<String>,
+    },
+}
+
+impl Backend {
+    /// Agent-style backend (ACP over stdio or WebSocket).
+    pub fn is_acp(&self) -> bool {
+        matches!(self, Self::Acp { .. } | Self::AcpWs { .. })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -81,9 +107,21 @@ pub struct Settings {
     pub folders: Vec<String>,
     /// Let the model file new chats into a folder and title them after the first reply.
     pub auto_sort: bool,
+    /// Don't show the "found conversations" banner (Claude Code / octomind scan). Already
+    /// imported conversations are still kept up to date.
+    pub hide_found: bool,
     pub fonts: Fonts,
     pub palette: Palette,
     pub layout: Layout,
+    /// Turso Cloud sync (plain, over TLS). Applied on next launch.
+    pub sync: Option<Remote>,
+}
+
+/// Remote replica: `libsql://<db>.turso.io` (or https://…) and a database auth token.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Remote {
+    pub url: String,
+    pub token: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -268,7 +306,11 @@ impl Chat {
     }
 
     pub fn push(&mut self, parent: Option<Uuid>, role: Role, text: String, files: Vec<Attachment>, reply_to: Option<Uuid>) -> Uuid {
-        let id = Uuid::new_v4();
+        self.push_with_id(Uuid::new_v4(), parent, role, text, files, reply_to)
+    }
+
+    /// `push` with a caller-chosen id (imports use stable ids so re-imports merge).
+    pub fn push_with_id(&mut self, id: Uuid, parent: Option<Uuid>, role: Role, text: String, files: Vec<Attachment>, reply_to: Option<Uuid>) -> Uuid {
         self.msgs.push(Msg { id, parent, role, text, files, reply_to, created: now() });
         self.head = Some(id);
         self.updated = now();

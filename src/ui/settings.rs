@@ -1,4 +1,5 @@
-//! Settings dialog: General · Providers · MCP · Appearance. Edits a form; Save writes settings.json.
+//! Settings dialog: General · Providers · MCP · Appearance · Data. Changes apply as you make them
+//! (debounced: a value is applied once it has been stable for one tick).
 
 use crate::ui::sf::sf;
 use gpui_kit::{
@@ -25,6 +26,8 @@ type FontPick = Entity<SelectState<SearchableVec<String>>>;
 
 struct ProviderForm {
     acp: bool,
+    /// ACP over WebSocket: f[0] url, f[1] token.
+    ws: bool,
     /// ACP only: run under sandbox-exec (writes confined to the working dir).
     sandbox: bool,
     name: Field,
@@ -34,6 +37,8 @@ struct ProviderForm {
 
 pub struct SettingsView {
     app: Entity<Kojiro>,
+    /// Rendered inside the main window (phone/tablet) rather than in its own window.
+    embedded: bool,
     tab: usize,
     auto_sort: bool,
     folders: Vec<String>,
@@ -50,16 +55,23 @@ pub struct SettingsView {
     weight: Entity<SliderState>,
     mono_size: Entity<SliderState>,
     padding: Entity<SliderState>,
+    composer_pad: Entity<SliderState>,
     layout: Layout,
     /// System-prompt file, prompts folder, skills folder.
     prompt_file: Field,
     prompts_dir: Field,
     skills_dir: Field,
+    /// Turso Cloud replica: url, token.
+    sync: [Field; 2],
+    /// Last applied settings (JSON) and the candidate seen on the previous tick.
+    applied: String,
+    pending: String,
 }
 
 /// Built-in palettes: (name, [base, accent, editor, panel, text]).
-const PRESETS: [(&str, [&str; 5]); 4] = [
-    ("Oscar", ["#165418", "#8f8fff", "#07090d", "#1e2227", "#e1e4ec"]),
+const PRESETS: [(&str, [&str; 5]); 5] = [
+    ("Default", ["#165418", "#8f8fff", "#07090d", "#1e2227", "#e1e4ec"]),
+    ("OLED Black", ["#1b1b24", "#8f8fff", "#000000", "#0b0b0d", "#f2f2f5"]),
     ("GitHub Dark HC", ["#1f6feb", "#71b7ff", "#0a0c10", "#151b23", "#f0f3f6"]),
     ("Warm clay", ["#5a3a2e", "#d97757", "#1f1e1d", "#2a2927", "#ece9e3"]),
     ("Nord", ["#3b4252", "#88c0d0", "#2e3440", "#3b4252", "#eceff4"]),
@@ -79,6 +91,7 @@ fn provider_form(p: &Provider, window: &mut Window, cx: &mut App) -> ProviderFor
     match &p.backend {
         Backend::Openai { base, key, model, image_model, temperature, max_tokens, extra } => ProviderForm {
             acp: false,
+            ws: false,
             sandbox: false,
             name,
             f: [
@@ -91,10 +104,22 @@ fn provider_form(p: &Provider, window: &mut Window, cx: &mut App) -> ProviderFor
                 field(extra.as_deref().unwrap_or(""), r#"{"reasoning_effort": "high"}"#, window, cx),
             ],
         },
+        Backend::AcpWs { url, token } => ProviderForm {
+            acp: true,
+            ws: true,
+            sandbox: false,
+            name,
+            f: std::array::from_fn(|i| match i {
+                0 => field(url, "wss://mac.local:7777", window, cx),
+                1 => cx.new(|cx| { let mut s = InputState::new(window, cx).placeholder("bridge token").masked(true); s.set_value(token.clone().unwrap_or_default(), window, cx); s }),
+                _ => field("", "", window, cx),
+            }),
+        },
         Backend::Acp { command, cwd, sandbox } => {
             let cwd = cwd.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
             ProviderForm {
                 acp: true,
+                ws: false,
                 sandbox: *sandbox,
                 name,
                 // [0] command, [1] working directory
@@ -109,6 +134,11 @@ fn provider_form(p: &Provider, window: &mut Window, cx: &mut App) -> ProviderFor
 }
 
 /// Settings live in their own window, like an IDE's preferences.
+/// In-window settings for touch form factors (no second window on mobile).
+pub fn embedded(app: Entity<Kojiro>, window: &mut Window, cx: &mut App) -> Entity<SettingsView> {
+    cx.new(|cx| SettingsView { embedded: true, ..SettingsView::new(app, window, cx) })
+}
+
 pub fn open(app: Entity<Kojiro>, cx: &mut App) {
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size(px(820.), px(620.)), cx)),
@@ -116,6 +146,39 @@ pub fn open(app: Entity<Kojiro>, cx: &mut App) {
     };
     gpui_kit::open_window(opts, cx, move |window, cx| cx.new(|cx| SettingsView::new(app, window, cx))).detach_and_log_err(cx);
 }
+
+/// Shown under Data › Import; mirrors `io::from_markdown` / `io::to_markdown`.
+const MD_FORMAT: &str = r#"```markdown
+---
+title: "Galois groups of cyclotomic fields"
+id: 0b6f2c1e-8d3a-4f6e-9a51-2c7d0e4b9f10
+created: 2026-12-01T10:00:00.000Z
+updated: 2026-12-01T10:20:00.000Z
+pinned: false
+---
+
+# Galois groups of cyclotomic fields
+
+## User
+
+Why is $[\mathbb{Q}(\zeta_n):\mathbb{Q}] = \varphi(n)$?
+
+## Assistant
+
+Because $\Phi_n$ is irreducible…
+
+## User
+
+> Attachment: notes.pdf
+
+And the Galois group?
+```
+
+- **Front matter** (between `---` lines) is required. Every key is optional: `title`, `id` (UUID), `created` / `updated` (RFC 3339), `pinned` (`true`/`false`).
+- **Turns** start with a line that is exactly `## User` or `## Assistant`. Everything until the next marker is that message, kept as Markdown (other `##` headings inside a message are fine). Text before the first marker, such as the `# Title` line, is ignored.
+- **Same `id`** as an existing chat merges into it. Without an `id`, a chat with the same title and first message is merged instead of duplicated.
+- **Timestamps:** messages are spread evenly between `created` and `updated`.
+- **Not carried:** branches and attachment files (`> Attachment:` lines stay as text). Use JSON for a lossless copy."#;
 
 const SECTIONS: [(&str, &str); 5] = [
     ("General", "gearshape.2"),
@@ -150,7 +213,7 @@ impl SettingsView {
         for f in &palette {
             cx.observe(f, |_, _, cx| cx.notify()).detach(); // live swatches
         }
-        Self {
+        let mut this = Self {
             fonts: [pick(&s.fonts.ui, window, cx), pick(&s.fonts.prose, window, cx), pick(&s.fonts.mono, window, cx)],
             palette,
             size: cx.new(|_| SliderState::new().min(12.).max(22.).step(1.).default_value(s.fonts.size)),
@@ -164,13 +227,52 @@ impl SettingsView {
             mono_size: cx.new(|_| SliderState::new().min(10.).max(18.).step(0.5).default_value(s.fonts.mono_size)),
             ui_size: cx.new(|_| SliderState::new().min(10.).max(16.).step(0.5).default_value(s.layout.ui_size)),
             padding: cx.new(|_| SliderState::new().min(0.).max(0.3).step(0.01).default_value(s.layout.padding)),
+            composer_pad: cx.new(|_| SliderState::new().min(0.).max(0.4).step(0.01).default_value(s.layout.composer_padding.unwrap_or(s.layout.padding))),
             layout: s.layout.clone(),
             prompt_file: field(&s.system_prompt_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default(), "none", window, cx),
             prompts_dir: field(&s.prompts_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(), "none", window, cx),
             skills_dir: field(&s.skills_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(), "none", window, cx),
+            sync: {
+                let r = s.sync.clone().unwrap_or_default();
+                [
+                    field(&r.url, "libsql://<db>-<org>.turso.io", window, cx),
+                    cx.new(|cx| { let mut i = InputState::new(window, cx).placeholder("database token").masked(true); i.set_value(r.token, window, cx); i }),
+                ]
+            },
             prompt,
             app,
+            embedded: false,
             tab: 0,
+            applied: String::new(),
+            pending: String::new(),
+        };
+        this.applied = this.snapshot(cx);
+        // Live apply: poll the form (cheap: a few reads + one small JSON) and apply changes that
+        // have settled, so typing a command doesn't respawn the agent per keystroke.
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(350)).await;
+            if this.update(cx, |v, cx| v.tick(cx)).is_err() {
+                break;
+            }
+        })
+        .detach();
+        this
+    }
+
+    fn snapshot(&self, cx: &App) -> String {
+        serde_json::to_string(&self.collect(cx)).unwrap_or_default()
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let now = self.snapshot(cx);
+        if now == self.applied {
+            self.pending.clear();
+        } else if now == self.pending {
+            self.applied = now;
+            let s = self.collect(cx);
+            self.app.update(cx, |a, cx| a.settings_changed(s, cx));
+        } else {
+            self.pending = now;
         }
     }
 
@@ -179,8 +281,15 @@ impl SettingsView {
         let mut s = Settings::load();
         s.system_prompt = self.prompt.read(cx).value().to_string();
         s.auto_sort = self.auto_sort;
-        s.layout = Layout { ui_size: self.ui_size.read(cx).value().start(), padding: self.padding.read(cx).value().start(), ..self.layout.clone() };
+        s.layout = Layout {
+            ui_size: self.ui_size.read(cx).value().start(),
+            padding: self.padding.read(cx).value().start(),
+            composer_padding: Some(self.composer_pad.read(cx).value().start()),
+            ..self.layout.clone()
+        };
         s.folders = self.folders.clone();
+        let url = v(&self.sync[0]);
+        s.sync = (!url.is_empty()).then(|| crate::store::Remote { url, token: v(&self.sync[1]) });
         let path = |f: &Field| Some(v(f)).filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
         (s.system_prompt_file, s.prompts_dir, s.skills_dir) = (path(&self.prompt_file), path(&self.prompts_dir), path(&self.skills_dir));
         s.providers = self
@@ -188,7 +297,9 @@ impl SettingsView {
             .iter()
             .map(|p| Provider {
                 name: v(&p.name),
-                backend: if p.acp {
+                backend: if p.ws {
+                    Backend::AcpWs { url: v(&p.f[0]), token: Some(v(&p.f[1])).filter(|t| !t.is_empty()) }
+                } else if p.acp {
                     Backend::Acp { command: v(&p.f[0]), cwd: Some(v(&p.f[1])).filter(|d| !d.is_empty()).map(std::path::PathBuf::from), sandbox: p.sandbox }
                 } else {
                     Backend::Openai {
@@ -328,7 +439,9 @@ impl SettingsView {
         let app = self.app.read(cx);
         let (state, active_cmd) = (app.acp_state.clone(), app.acp.as_ref().map(|a| a.command.clone()));
         let cards: Vec<AnyElement> = self.providers.iter().enumerate().map(|(i, p)| {
-            let labels: &[(&'static str, &'static str)] = if p.acp {
+            let labels: &[(&'static str, &'static str)] = if p.ws {
+                &[("Agent URL", "ws:// or wss:// — e.g. a `kj bridge` running on your Mac"), ("Token", "Bearer token configured on the bridge")]
+            } else if p.acp {
                 &[("Agent command", "Spawned over stdio, e.g. octomind acp")]
             } else {
                 &[("Base URL", "OpenAI-compatible endpoint"), ("API key", ""), ("Chat model", ""), ("Image model", "Optional, for image generation"),
@@ -336,18 +449,19 @@ impl SettingsView {
             };
             let head = h_flex().px_4().py_2().gap_2().items_center()
                 .child(div().flex_1().child(Input::new(&p.name).small()))
-                .child(div().px_2().py_0p5().rounded_md().bg(t.colors.background).text_xs().text_color(t.colors.muted_foreground).child(if p.acp { "ACP agent" } else { "OpenAI-compatible" }))
+                .child(div().px_2().py_0p5().rounded_md().bg(t.colors.background).text_xs().text_color(t.colors.muted_foreground).child(if p.ws { "ACP · WebSocket" } else if p.acp { "ACP agent" } else { "OpenAI-compatible" }))
                 .child(Button::new(("rmp", i)).ghost().with_size(px(24.)).icon(sf("xmark")).on_click(cx.listener(move |v, _, _, cx| { v.providers.remove(i); cx.notify() })))
                 .into_any_element();
             let mut rows = vec![head];
             rows.extend(labels.iter().zip(&p.f).map(|((l, h), f)| Self::row(*l, *h, div().w_full().child(Input::new(f).small()), cx)));
-            if p.acp {
+            if p.acp && !p.ws {
                 rows.push(self.path_row(if i == 0 { "pick-cwd-0" } else { "pick-cwd-n" }, "Working directory", "Where sessions start. Blank: a scratch dir under $TMPDIR when sandboxed, else your home.".into(), &p.f[1], true, cx));
                 rows.push(Self::row("Sandbox", "sandbox-exec: file writes only in the working dir, temp and the agent's own config. Reads and network allowed.",
                     Switch::new(("sandbox", i)).checked(p.sandbox).on_change(cx.listener(move |v, b: &bool, _, cx| { v.providers[i].sandbox = *b; cx.notify() })), cx));
             }
             // Live view of the connected agent (what the protocol exposes).
-            if p.acp && active_cmd.as_deref() == Some(&*p.f[0].read(cx).value()) {
+            let live = active_cmd.as_deref().is_some_and(|k| if p.ws { k == format!("ws|{}", p.f[0].read(cx).value()) } else { k.starts_with(&format!("{}|", p.f[0].read(cx).value())) });
+            if p.acp && live {
                 let status = match (&state.error, state.connected) {
                     (Some(e), _) => format!("Error: {e}"),
                     (None, true) => format!("{} {} · connected", state.name, state.version),
@@ -366,11 +480,13 @@ impl SettingsView {
             }
             Self::card(None, rows, cx).into_any_element()
         }).collect();
-        let add = |acp: bool| {
+        let add = |acp: bool, ws: bool| {
             cx.listener(move |v: &mut Self, _, window, cx| {
                 let p = Provider {
-                    name: if acp { "Agent" } else { "OpenAI" }.into(),
-                    backend: if acp {
+                    name: if ws { "Remote agent" } else if acp { "Agent" } else { "OpenAI" }.into(),
+                    backend: if ws {
+                        Backend::AcpWs { url: "ws://127.0.0.1:7777".into(), token: None }
+                    } else if acp {
                         Backend::Acp { command: "claude-agent-acp".into(), cwd: None, sandbox: true }
                     } else {
                         Backend::Openai { base: "https://api.openai.com/v1".into(), key: String::new(), model: "gpt-5".into(), image_model: Some("gpt-image-1".into()), temperature: None, max_tokens: None, extra: None }
@@ -382,8 +498,9 @@ impl SettingsView {
         };
         v_flex().gap_4().children(cards).child(
             h_flex().gap_2()
-                .child(Button::new("addoa").small().icon(sf("plus")).label("OpenAI-compatible").on_click(add(false)))
-                .child(Button::new("addacp").small().icon(sf("plus")).label("ACP agent").on_click(add(true))),
+                .child(Button::new("addoa").small().icon(sf("plus")).label("OpenAI-compatible").on_click(add(false, false)))
+                .child(Button::new("addacp").small().icon(sf("plus")).label("ACP agent").on_click(add(true, false)))
+                .child(Button::new("addws").small().icon(sf("plus")).label("ACP over WebSocket").on_click(add(true, true))),
         )
     }
 
@@ -415,12 +532,21 @@ impl SettingsView {
         v_flex()
             .gap_6()
             .child(Self::card(Some("Import"), vec![
-                Self::row("Import chats", "Markdown (~/ai/knowledge/chats format), kojiro JSON, or whole folders. Same ids are replaced.", act("imp", "Import…", |a, cx| a.import_chats(cx)), cx),
+                Self::row("Import chats", "Markdown (.md, format below), kojiro JSON (.json, lossless), or whole folders (recursive; dot-folders skipped). Re-imports merge: nothing is duplicated, new messages are added.", act("imp", "Import…", |a, cx| a.import_chats(cx)), cx),
+                Self::block("Markdown format", "One file per chat, one linear thread. Same layout as Markdown export, so exports round-trip.",
+                    div().text_size(px(12.)).child(TextView::markdown("md-format", MD_FORMAT)), cx),
             ], cx))
             .child(Self::card(Some("Export"), vec![
                 Self::row("All chats as Markdown", "Current branch of each chat", act("exm", "Export…", |a, cx| a.export_markdown(true, cx)), cx),
                 Self::row("Current chat as Markdown", "", act("exc", "Export…", |a, cx| a.export_markdown(false, cx)), cx),
                 Self::row("All chats as JSON", "Lossless: every branch", act("exj", "Export…", |a, cx| a.export_json(cx)), cx),
+            ], cx))
+            .child(Self::card(Some("Sync"), vec![
+                Self::row("Turso Cloud database", "Embedded replica over TLS; chats push on save and pull every minute. Applies on next launch.",
+                    div().w_full().child(Input::new(&self.sync[0]).small()), cx),
+                Self::row("Auth token", "turso db tokens create <db>", div().w_full().child(Input::new(&self.sync[1]).small()), cx),
+                Self::row("Status", if crate::db::synced() { "Syncing (kojiro-sync.db)" } else { "Local only" },
+                    act("sync-now", "Sync now", |a, cx| a.sync_now(cx)), cx),
             ], cx))
             .child(Self::card(Some("Storage"), vec![
                 Self::row("Data folder", format!("{} · kojiro.db, settings.json, files/", d.display()), open, cx),
@@ -465,6 +591,7 @@ impl SettingsView {
             .child(Self::card(Some("Layout"), vec![
                 Self::row("Interface size", "Sidebar, tabs, menus", slider(&self.ui_size, format!("{ui_size}px")), cx),
                 Self::row("Chat side padding", "0 = full width · ⌥⌘C toggles", slider(&self.padding, if pad <= 0.001 { "full".into() } else { format!("{:.0}%", pad * 100.) }), cx),
+                Self::row("Prompt bar width", "Side padding of the prompt bar", slider(&self.composer_pad, { let c = self.composer_pad.read(cx).value().start(); if c <= 0.001 { "full".into() } else { format!("{:.0}% each side", c * 100.) } }), cx),
                 toggle("bubbles", "Message bubbles", "Your messages in rounded bubbles", self.layout.bubbles, |l, b| l.bubbles = b, cx),
                 toggle("timestamps", "Timestamps", "Relative time under each message", self.layout.timestamps, |l, b| l.timestamps = b, cx),
             ], cx))
@@ -481,7 +608,7 @@ impl SettingsView {
                         .plugin(super::math::Inline).plugin(super::math::Block),
                 ), cx),
             ], cx))
-            .child(Self::card(Some("Palette"), std::iter::once(Self::block("Presets", "", h_flex().gap_2().flex_wrap().children(presets), cx)).chain(colors).collect(), cx))
+            .child(Self::card(Some("Theme"), std::iter::once(Self::block("Themes", "Default keeps the current look; OLED Black uses true black for OLED screens. Fine-tune below.", h_flex().gap_2().flex_wrap().children(presets), cx)).chain(colors).collect(), cx))
     }
 }
 
@@ -503,6 +630,37 @@ impl Render for SettingsView {
                 .child(sf(icon).with_size(px(15.))).child(*name)
                 .on_click(cx.listener(move |v, _, _, cx| { v.tab = i; cx.notify() }))
         });
+        let content = |pad: Pixels| {
+            div().id("settings-body").flex_1().min_h_0().overflow_y_scroll().child(
+                v_flex().w_full().max_w(px(760.)).mx_auto().px(pad).pt_6().pb_8().gap_5()
+                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(SECTIONS[self.tab.min(4)].0))
+                    .child(body),
+            )
+        };
+        if self.embedded {
+            // Touch layout: header with Done, sections as a scrollable chip row, full-width content.
+            let app = self.app.clone();
+            let chips = SECTIONS.iter().enumerate().map(|(i, (name, icon))| {
+                h_flex().id(("chip", i)).flex_none().gap_1p5().px_3().py_1p5().rounded_full().cursor_pointer()
+                    .bg(if self.tab == i { t.colors.sidebar_accent } else { t.colors.muted })
+                    .child(sf(icon).with_size(px(15.))).child(*name)
+                    .on_click(cx.listener(move |v, _, _, cx| { v.tab = i; cx.notify() }))
+            });
+            return v_flex()
+                .size_full()
+                .bg(t.colors.background)
+                .text_color(t.colors.foreground)
+                .text_sm()
+                .child(
+                    h_flex().h(px(48.)).px_2().items_center().gap_2().border_b_1().border_color(t.colors.border)
+                        .child(Button::new("done").ghost().label("Done").on_click(move |_, _, cx| app.update(cx, |a, cx| a.close_settings(cx))))
+                        .child(div().flex_1().text_center().font_weight(FontWeight::SEMIBOLD).child("Settings"))
+                        .child(div().w(px(56.))), // balances Done
+                )
+                .child(h_flex().id("chips").gap_2().px_3().py_2().overflow_x_scroll().children(chips))
+                .child(content(px(16.)))
+                .into_any_element();
+        }
         v_flex()
             .size_full()
             .bg(t.colors.background)
@@ -519,22 +677,9 @@ impl Render for SettingsView {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                div().id("settings-body").flex_1().min_h_0().overflow_y_scroll().child(
-                                    v_flex().w_full().max_w(px(760.)).mx_auto().px_8().pt_6().pb_8().gap_5()
-                                        .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(SECTIONS[self.tab.min(4)].0))
-                                        .child(body),
-                                ),
-                            )
-                            .child(
-                                h_flex().justify_end().gap_2().px_6().py_3().border_t_1().border_color(t.colors.border)
-                                    .child(Button::new("cancel").ghost().small().label("Close").on_click(|_, window, _| window.remove_window()))
-                                    .child(Button::new("save").primary().small().label("Save").on_click(cx.listener(|v, _, _, cx| {
-                                        let s = v.collect(cx);
-                                        v.app.update(cx, |a, cx| a.settings_changed(s, cx));
-                                    }))),
-                            ),
+                            .child(content(px(32.))),
                     ),
             )
+            .into_any_element()
     }
 }

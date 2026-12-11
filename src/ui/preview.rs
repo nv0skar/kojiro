@@ -73,7 +73,10 @@ impl Kojiro {
     pub(super) fn open_preview(&mut self, kind: Kind, code: &str, cx: &mut Context<Self>) {
         let t = cx.theme();
         self.preview.html = Some(page(kind, code, &css(t.colors.background), &css(t.colors.foreground)));
-        self.tree = true; // the preview lives in the right-hand pane
+        self.open_side(super::SideTab::Preview); // the preview lives in the right-hand pane…
+        if self.form == super::form::Form::Phone {
+            self.screen = super::form::Screen::Side; // …or its own screen on phones
+        }
         cx.notify();
     }
 
@@ -82,7 +85,7 @@ impl Kojiro {
         if let Some(v) = self.preview.view.borrow().as_ref() {
             v.set_visible(false).ok();
         }
-        cx.notify();
+        self.close_side(cx);
     }
 
     /// Start of frame: assume hidden until the pane paints.

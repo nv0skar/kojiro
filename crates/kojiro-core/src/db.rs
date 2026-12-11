@@ -14,27 +14,79 @@ CREATE TABLE IF NOT EXISTS msgs (
     files TEXT NOT NULL, reply_to TEXT, created INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS msgs_chat ON msgs (chat, created);";
 
-static DB: OnceCell<(Database, Connection)> = OnceCell::const_new();
+enum Db {
+    Local(#[allow(dead_code)] Database),
+    Synced(turso::sync::Database),
+}
 
+static DB: OnceCell<(Db, Connection)> = OnceCell::const_new();
+
+async fn migrate(c: &Connection) -> Result<()> {
+    c.execute_batch(SCHEMA).await?;
+    // v2: pinned chats. Fails harmlessly when the column already exists.
+    c.execute("ALTER TABLE chats ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", ()).await.ok();
+    Ok(())
+}
+
+/// Local file by default; with `Settings.sync`, an embedded replica of a Turso Cloud database
+/// (its own file, so turning sync off falls back to the untouched local db).
 async fn conn() -> Result<&'static Connection> {
     let (_, c) = DB
         .get_or_try_init(|| async {
-            let db = Builder::new_local(&dir().join("kojiro.db").to_string_lossy()).build().await?;
-            let c = db.connect()?;
-            c.execute_batch(SCHEMA).await?;
-            // v2: pinned chats. Fails harmlessly when the column already exists.
-            c.execute("ALTER TABLE chats ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", ()).await.ok();
+            let local = dir().join("kojiro.db");
+            let Some(cfg) = crate::store::Settings::load().sync.filter(|s| !s.url.is_empty()) else {
+                let db = Builder::new_local(&local.to_string_lossy()).build().await?;
+                let c = db.connect()?;
+                migrate(&c).await?;
+                return anyhow::Ok((Db::Local(db), c));
+            };
+            let path = dir().join("kojiro-sync.db");
+            let fresh = !path.exists();
+            let db = turso::sync::Builder::new_remote(&path.to_string_lossy())
+                .with_remote_url(cfg.url)
+                .with_auth_token(cfg.token)
+                .with_client_name("kojiro")
+                .bootstrap_if_empty(true)
+                .build()
+                .await?;
+            let c = db.connect().await?;
+            migrate(&c).await?;
+            let db = Db::Synced(db);
+            if fresh && local.exists() {
+                // First sync on this device: carry the local chats over (ids are stable, so
+                // replicas from other devices merge instead of duplicating).
+                let src = Builder::new_local(&local.to_string_lossy()).build().await?.connect()?;
+                for chat in read(&src).await? {
+                    write(&c, chat).await?;
+                }
+            }
             anyhow::Ok((db, c))
         })
         .await?;
     Ok(c)
 }
 
+/// Push local writes, then pull remote ones. Ok(true) when remote changes arrived.
+/// No-op without sync configured.
+pub async fn sync() -> Result<bool> {
+    conn().await?;
+    let Some((Db::Synced(db), _)) = DB.get() else { return Ok(false) };
+    db.push().await?;
+    Ok(db.pull().await?)
+}
+
+pub fn synced() -> bool {
+    matches!(DB.get(), Some((Db::Synced(_), _)))
+}
+
 fn id(s: Option<String>) -> Option<Uuid> { s.and_then(|s| s.parse().ok()) }
 fn sid(u: Option<Uuid>) -> Option<String> { u.map(|u| u.to_string()) }
 
 pub async fn load() -> Result<Vec<Chat>> {
-    let c = conn().await?;
+    read(conn().await?).await
+}
+
+async fn read(c: &Connection) -> Result<Vec<Chat>> {
     let mut chats = Vec::new();
     let mut rows = c.query("SELECT id, title, folder, updated, head, pinned FROM chats ORDER BY updated DESC", ()).await?;
     while let Some(r) = rows.next().await? {
@@ -66,7 +118,14 @@ pub async fn load() -> Result<Vec<Chat>> {
 }
 
 pub async fn save(chat: Chat) -> Result<()> {
-    let c = conn().await?;
+    write(conn().await?, chat).await?;
+    if let Some((Db::Synced(db), _)) = DB.get() {
+        db.push().await?;
+    }
+    Ok(())
+}
+
+async fn write(c: &Connection, chat: Chat) -> Result<()> {
     c.execute(
         "INSERT OR REPLACE INTO chats (id, title, folder, updated, head, pinned) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         (chat.id.to_string(), chat.title, chat.folder, chat.updated as i64, sid(chat.head), chat.pinned as i64),
@@ -95,6 +154,9 @@ pub async fn delete(chat: Uuid) -> Result<()> {
     let c = conn().await?;
     c.execute("DELETE FROM msgs WHERE chat = ?1", [chat.to_string()]).await?;
     c.execute("DELETE FROM chats WHERE id = ?1", [chat.to_string()]).await?;
+    if let Some((Db::Synced(db), _)) = DB.get() {
+        db.push().await?;
+    }
     Ok(())
 }
 

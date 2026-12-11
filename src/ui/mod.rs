@@ -2,6 +2,8 @@
 
 mod math;
 mod archive;
+mod form;
+mod found;
 mod attach;
 mod context;
 mod preview;
@@ -72,6 +74,31 @@ struct Row {
     text: Entity<TextViewState>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SideTab {
+    Tree,
+    Preview,
+    Output,
+    Found,
+}
+
+impl SideTab {
+    fn label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Tree => ("Tree", "arrow.triangle.branch"),
+            Self::Preview => ("Preview", "play.rectangle"),
+            Self::Output => ("Output", "terminal"),
+            Self::Found => ("Found", "tray.and.arrow.down"),
+        }
+    }
+}
+
+struct CmdOut {
+    cmd: String,
+    text: Entity<TextViewState>,
+    running: bool,
+}
+
 struct Live {
     job: tokio::task::AbortHandle,
     chat: Uuid,
@@ -95,6 +122,8 @@ pub struct Kojiro {
     search: Entity<InputState>,
     files: Vec<Attachment>,
     reply: Option<Uuid>,
+    /// Branching in place: (chat, head before branching) so the branch can be abandoned.
+    branch: Option<(Uuid, Option<Uuid>)>,
     image: bool,
     sidebar: bool,
     tree: bool,
@@ -102,6 +131,11 @@ pub struct Kojiro {
     tab: usize,
     /// Sender of the running generation, used to finish it early on Stop.
     stop_tx: Option<tokio::sync::mpsc::UnboundedSender<Ev>>,
+    /// Conversations found by the background scan, awaiting the user's OK (chats, summary).
+    found: Option<(Vec<Chat>, String)>,
+    /// Found-conversations review pane open, and the one being previewed.
+    reviewing: bool,
+    found_preview: Option<(Uuid, Entity<TextViewState>)>,
     /// Transient status-bar message.
     flash: Option<String>,
     /// Reasoning effort for OpenAI-compatible reasoning models; None = provider default.
@@ -110,13 +144,22 @@ pub struct Kojiro {
     show_thought: bool,
     /// Persistent ACP connection for the active provider (when it is an ACP agent) and its last state.
     acp: Option<crate::acp::Acp>,
-    /// Prompt-bar resize: last painted bounds of the composer area, and the drag in progress.
-    comp_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
-    comp_drag: bool,
     /// Slash-command popup state.
     slash_open: bool,
     slash_sel: usize,
     acp_state: crate::acp::AgentState,
+    /// Form factor (desktop / tablet / phone) and, on phones, the screen on top of the stack.
+    form: form::Form,
+    screen: form::Screen,
+    /// In-window settings for touch form factors.
+    settings_view: Option<Entity<settings::SettingsView>>,
+    /// Output of the last slash command (shown in the side pane, not saved into the chat).
+    cmd_out: Option<CmdOut>,
+    /// Panel visibility before a transient pane (preview / command / found) opened it; closing
+    /// the pane restores it.
+    side_restore: Option<bool>,
+    /// View picked in the right panel's switcher (None: newest transient view, else the tree).
+    side_tab: Option<SideTab>,
     /// Artifact preview (embedded webview) shown in the right-hand pane.
     preview: preview::Preview,
     /// Floating context-breakdown panel (own entity: dragging repaints only it).
@@ -154,6 +197,9 @@ enum Cmd {
     Folder(Option<String>),
     Provider(usize),
     Open(Uuid),
+    FoundReview,
+    FoundImport,
+    FoundBanner,
 }
 
 fn age(t: u64) -> &'static str {
@@ -217,6 +263,22 @@ pub fn apply_theme(set: &Settings, cx: &mut App) {
 
 /// macOS title-bar behaviour for our own strips: drag moves the window, double-click zooms/minimises
 /// (per system setting). Presses already handled by a button (default prevented) don't move it.
+/// Cheap "liquid glass": translucent light-to-dark fill, bright top rim (inset 1px highlight),
+/// faint border and a soft drop shadow. No backdrop blur (gpui would need an offscreen pass),
+/// so it costs nothing per frame. `lit`: focused — rim and glow pick up the accent.
+pub(crate) fn glass<E: Styled>(e: E, t: &gpui_kit::component::Theme, lit: bool) -> E {
+    let white = hsla(0., 0., 1., 1.);
+    let accent = t.colors.primary;
+    e.bg(linear_gradient(180., linear_color_stop(white.opacity(0.13), 0.), linear_color_stop(white.opacity(0.04), 1.)))
+        .border_1()
+        .border_color(if lit { accent.opacity(0.45) } else { white.opacity(0.10) })
+        .shadow(vec![
+            BoxShadow { color: white.opacity(0.16), offset: point(px(0.), px(1.)), blur_radius: px(0.), spread_radius: px(0.), inset: true },
+            BoxShadow { color: hsla(0., 0., 0., 0.22), offset: point(px(0.), px(2.)), blur_radius: px(8.), spread_radius: px(-2.), inset: false },
+            BoxShadow { color: if lit { accent.opacity(0.08) } else { hsla(0., 0., 0., 0.) }, offset: point(px(0.), px(0.)), blur_radius: px(18.), spread_radius: px(0.), inset: false },
+        ])
+}
+
 pub(crate) fn titlebar(el: Stateful<Div>) -> Stateful<Div> {
     // Arm on press, move on the first drag: macOS only honours `performWindowDragWithEvent`
     // while a drag event is current (same approach as gpui-component's TitleBar).
@@ -287,18 +349,26 @@ impl Kojiro {
             search,
             files: vec![],
             reply: None,
+            branch: None,
             image: false,
             sidebar: true,
             tree: false,
             stop_tx: None,
             flash: None,
+            found: None,
+            reviewing: false,
+            found_preview: None,
             effort: None,
             show_thought: true,
             ctx: None,
             preview: Default::default(),
+            cmd_out: None,
+            side_restore: None,
+            side_tab: None,
+            form: form::Form::detect(),
+            screen: form::Screen::List,
+            settings_view: None,
             acp: None,
-            comp_bounds: Default::default(),
-            comp_drag: false,
             slash_open: false,
             slash_sel: 0,
             acp_state: Default::default(),
@@ -313,18 +383,11 @@ impl Kojiro {
 
     /// Keep exactly one live connection for the active ACP provider; mirror its state into the view.
     pub(super) fn ensure_acp(&mut self, cx: &mut Context<Self>) {
-        let want = match self.set.provider() {
-            Some(p @ crate::store::Provider { backend: crate::store::Backend::Acp { command, cwd, sandbox }, .. }) => Some((p.name.clone(), command.clone(), cwd.clone(), *sandbox)),
-            _ => None,
-        };
-        let key = want.as_ref().map(|(n, c, d, s)| {
-            let d = d.clone().unwrap_or_else(|| if *s { std::env::temp_dir().join("kojiro-agent").join(n.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect::<String>()) } else { dirs::home_dir().unwrap_or_default() });
-            format!("{c}|{}|{s}", d.display())
-        });
+        let key = self.set.provider().and_then(crate::acp::Acp::key_for);
         if self.acp.as_ref().map(|a| (&a.command, a.alive())) == key.as_ref().map(|k| (k, true)) {
             return;
         }
-        self.acp = want.map(|(name, cmd, cwd, sandbox)| crate::acp::Acp::spawn(&RT, &name, &cmd, cwd.as_deref(), sandbox, &self.set.mcp_servers));
+        self.acp = self.set.provider().and_then(|p| crate::acp::Acp::for_provider(RT.handle(), p, &self.set.mcp_servers));
         self.acp_state = Default::default();
         let Some(mut rx) = self.acp.as_ref().map(|a| a.state.clone()) else { return cx.notify() };
         cx.spawn(async move |this, cx| {
@@ -355,6 +418,32 @@ impl Kojiro {
         if let Some((k, code)) = block {
             self.open_preview(k, &code, cx);
         }
+    }
+
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.touch() {
+            self.settings_view = Some(settings::embedded(cx.entity(), window, cx));
+            self.screen = form::Screen::Settings;
+            cx.notify();
+        } else {
+            settings::open(cx.entity(), cx);
+        }
+    }
+
+    pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_view = None;
+        self.screen = if self.cur.is_some() { form::Screen::Chat } else { form::Screen::List };
+        cx.notify();
+    }
+
+    /// Phone back navigation: side/settings → chat → list.
+    pub(super) fn back(&mut self, cx: &mut Context<Self>) {
+        self.screen = match self.screen {
+            form::Screen::Side | form::Screen::Settings => form::Screen::Chat,
+            _ => form::Screen::List,
+        };
+        self.settings_view = None;
+        cx.notify();
     }
 
     fn chat(&self) -> Option<&Chat> {
@@ -389,6 +478,7 @@ impl Kojiro {
 
     fn open(&mut self, id: Option<Uuid>, cx: &mut Context<Self>) {
         self.activate(id.map_or(Tab::Draft, Tab::Chat), cx);
+        self.screen = form::Screen::Chat;
     }
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -414,7 +504,12 @@ impl Kojiro {
             return;
         }
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
+        // Agent slash commands are control messages: their output goes to the side pane.
+        if text.starts_with('/') && self.files.is_empty() && self.acp.is_some() {
+            return self.run_command(text, cx);
+        }
         let (files, reply) = (std::mem::take(&mut self.files), self.reply.take());
+        self.branch = None; // the new message makes the branch real
         let id = self.current();
         self.update(id, |c| {
             if c.msgs.is_empty() {
@@ -437,17 +532,8 @@ impl Kojiro {
         self.ensure_acp(cx);
         let job = match &self.acp {
             Some(acp) => {
-                let thread = chat.thread();
-                let users: Vec<&Msg> = thread.iter().filter(|m| m.role == Role::User).collect();
-                if let Some(last) = users.last() {
-                    acp.prompt(crate::acp::Turn {
-                        chat: id,
-                        prev_user: users.len().checked_sub(2).map(|i| users[i].id),
-                        head: last.id,
-                        transcript: llm::transcript(&chat),
-                        latest: llm::flat_text(&chat, last),
-                        tx: tx.clone(),
-                    });
+                if let Some(turn) = crate::acp::Turn::for_chat(&chat, tx.clone()) {
+                    acp.prompt(turn);
                 }
                 RT.spawn(async {}).abort_handle() // nothing to abort locally; Stop sends session/cancel
             }
@@ -512,6 +598,87 @@ impl Kojiro {
         cx.notify();
     }
 
+    fn run_command(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(acp) = self.acp.clone() else { return };
+        let chat = self.chat().cloned().unwrap_or_else(Chat::new);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        acp.prompt(crate::acp::Turn::command(&chat, text.clone(), tx));
+        let view = cx.new(|cx| TextViewState::markdown("", cx));
+        self.cmd_out = Some(CmdOut { cmd: text, text: view.clone(), running: true });
+        self.preview.html = None; // the command panel takes the side pane
+        self.open_side(SideTab::Output);
+        if self.form == form::Form::Phone {
+            self.screen = form::Screen::Side;
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = rx.recv().await {
+                let done = matches!(ev, Ev::Done(_));
+                let ok = this.update(cx, |v, cx| {
+                    match ev {
+                        Ev::Delta(d) => view.update(cx, |s, cx| s.push_str(&d, cx)),
+                        Ev::Tool(t) => view.update(cx, |s, cx| s.push_str(&format!("\n`⚙ {t}`\n"), cx)),
+                        Ev::Done(Err(e)) => view.update(cx, |s, cx| s.push_str(&format!("\n\n**Error:** {e:#}"), cx)),
+                        _ => {}
+                    }
+                    if done && let Some(c) = &mut v.cmd_out {
+                        c.running = false;
+                    }
+                    cx.notify();
+                });
+                if ok.is_err() || done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Views the right panel can show right now, in switcher order.
+    fn side_views(&self) -> Vec<SideTab> {
+        let mut v = vec![SideTab::Tree];
+        if self.preview.html.is_some() { v.push(SideTab::Preview) }
+        if self.cmd_out.is_some() { v.push(SideTab::Output) }
+        if self.reviewing && self.found.is_some() { v.push(SideTab::Found) }
+        v
+    }
+
+    /// A transient pane is taking the right panel: remember whether it was open.
+    pub(super) fn open_side(&mut self, tab: SideTab) {
+        self.side_tab = Some(tab); // show the view that just opened
+        if self.side_restore.is_none() {
+            self.side_restore = Some(self.tree);
+        }
+        self.tree = true;
+    }
+
+    /// The transient pane closed: put the panel back the way it was (if no other pane is up).
+    pub(super) fn close_side(&mut self, cx: &mut Context<Self>) {
+        if self.preview.html.is_none() && self.cmd_out.is_none() && !self.reviewing && let Some(was) = self.side_restore.take() {
+            self.tree = was;
+        }
+        cx.notify();
+    }
+
+    fn command_pane(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let c = self.cmd_out.as_ref()?;
+        let t = cx.theme().clone();
+        Some(
+            v_flex()
+                .size_full()
+                .child(
+                    titlebar(h_flex().id("cmd-strip").h(px(38.)).px_3().gap_2().items_center().text_size(px(11.)).text_color(t.colors.muted_foreground))
+                        .child(div().font_family(t.mono_font_family.clone()).text_color(t.colors.primary).child(c.cmd.clone()))
+                        .child(div().flex_1())
+                        .when(c.running, |d| d.child(ShimmerText::new("running…").id("cmd-run").highlight_color(t.colors.primary)))
+                        .child(Button::new("cmd-close").ghost().with_size(px(22.)).icon(sf("xmark")).on_click(cx.listener(|v, _, _, cx| { v.cmd_out = None; v.close_side(cx) }))),
+                )
+                .child(div().id("cmd-body").flex_1().min_h_0().overflow_y_scroll().p_3().border_t_1().border_color(t.colors.border)
+                    .text_size(px(13.)).child(TextView::new(&c.text).selectable(true)))
+                .into_any_element(),
+        )
+    }
+
     /// Abort the running request and keep what has streamed so far.
     fn stop(&mut self) {
         if let (Some(l), Some(tx)) = (&self.live, self.stop_tx.take()) {
@@ -534,6 +701,26 @@ impl Kojiro {
         .detach();
     }
 
+    /// Continue the conversation from `at` as a new branch of the same chat (siblings show up in
+    /// the tree; the agent resumes that branch's session or is primed with its transcript).
+    fn branch_here(&mut self, at: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.chat() else { return };
+        let (id, old) = (c.id, c.head);
+        if self.branch.is_none() {
+            self.branch = Some((id, old));
+        }
+        self.update(id, |c| c.head = Some(at));
+        self.rebuild(cx);
+        self.input.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    fn abandon_branch(&mut self, cx: &mut Context<Self>) {
+        if let Some((id, old)) = self.branch.take() {
+            self.update(id, |c| c.head = old);
+            self.rebuild(cx);
+        }
+    }
+
     fn fork(&mut self, at: Uuid, cx: &mut Context<Self>) {
         let Some(f) = self.chat().map(|c| c.fork(at)) else { return };
         persist(&f);
@@ -542,7 +729,7 @@ impl Kojiro {
         self.open(Some(id), cx);
     }
 
-    fn delete(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    pub(super) fn delete(&mut self, id: Uuid, cx: &mut Context<Self>) {
         self.chats.retain(|c| c.id != id);
         RT.spawn(db::delete(id));
         if let Some(ix) = self.tabs.iter().position(|t| *t == Tab::Chat(id)) {
@@ -556,9 +743,18 @@ impl Kojiro {
         let last = self.chat().and_then(|c| c.thread().last().cloned());
         match cmd {
             Cmd::New => self.open(None, cx),
-            Cmd::Settings => settings::open(cx.entity(), cx),
+            Cmd::Settings => self.open_settings(window, cx),
             Cmd::Sidebar => self.sidebar = !self.sidebar,
-            Cmd::Tree => self.tree = !self.tree,
+            Cmd::Tree if self.form == form::Form::Phone => self.screen = form::Screen::Side,
+            Cmd::Tree => {
+                self.tree = !self.tree;
+                if !self.tree {
+                    self.side_restore = None;
+                    self.preview.html = None;
+                    self.cmd_out = None;
+                    self.reviewing = false;
+                }
+            }
             Cmd::Search => return self.open_search(window, cx),
             Cmd::Image => self.image = !self.image,
             Cmd::Attach => self.attach(cx),
@@ -608,6 +804,13 @@ impl Kojiro {
                 self.settings_changed(s, cx);
             }
             Cmd::Open(id) => self.open(Some(id), cx),
+            Cmd::FoundReview => self.review_found(cx),
+            Cmd::FoundImport => self.import_found(cx),
+            Cmd::FoundBanner => {
+                let mut s = self.set.clone();
+                s.hide_found = !s.hide_found;
+                self.settings_changed(s, cx);
+            }
         }
         // Keep keyboard focus inside the window so shortcuts keep dispatching after dialogs close.
         self.input.update(cx, |s, cx| s.focus(window, cx));
@@ -621,8 +824,8 @@ impl Kojiro {
         let x = |n: Icon| n;
         let mut entries: Vec<Entry> = vec![
             ("New chat".into(), i(sf("plus")), "⌘N", Cmd::New),
-            ("Toggle sidebar".into(), i(sf("sidebar.left")), "⌘L", Cmd::Sidebar),
-            ("Toggle conversation tree".into(), x(sf("arrow.triangle.branch")), "⇧⌘T", Cmd::Tree),
+            ("Toggle left panel".into(), i(sf("sidebar.left")), "⌘L", Cmd::Sidebar),
+            ("Toggle right panel".into(), x(sf("sidebar.right")), "⇧⌘T", Cmd::Tree),
             ("Search chats".into(), i(sf("magnifyingglass")), "⇧⌘F", Cmd::Search),
             ("Attach files".into(), x(sf("paperclip")), "⌘O", Cmd::Attach),
             ("Attach screenshot".into(), x(sf("photo")), "", Cmd::Screenshot),
@@ -634,7 +837,14 @@ impl Kojiro {
             ("Import chats (Markdown / JSON / folder)…".into(), i(sf("folder.badge.plus")), "", Cmd::Import),
             ("Export all chats as Markdown…".into(), i(sf("folder")), "", Cmd::ExportAll),
             ("Export all chats as JSON (lossless)…".into(), i(sf("folder")), "", Cmd::ExportJson),
+            (format!("Found conversations banner: {}", if self.set.hide_found { "hidden → show" } else { "shown → hide" }).into(), i(sf("tray.and.arrow.down")), "", Cmd::FoundBanner),
         ];
+        if let Some((list, _)) = &self.found {
+            entries.extend([
+                (format!("Review found conversations ({})", list.len()).into(), i(sf("tray.and.arrow.down")), "", Cmd::FoundReview),
+                (format!("Import all found conversations ({})", list.len()).into(), i(sf("tray.and.arrow.down")), "", Cmd::FoundImport),
+            ]);
+        }
         if self.chat().is_some() {
             entries.extend([
                 ("Retry last reply".into(), i(sf("arrow.clockwise")), "⌘R", Cmd::Retry),
@@ -707,11 +917,18 @@ impl Kojiro {
             .bg(t.colors.sidebar)
             .border_t_1()
             .border_color(t.colors.sidebar_border)
+            // Zed-style panel toggles at the ends of the status bar.
+            .child(Button::new("toggle-left").ghost().with_size(px(20.)).icon(sf("sidebar.left")).tooltip("Toggle left panel (⌘L)")
+                .when(self.sidebar, |b| b.text_color(t.colors.foreground))
+                .on_click(cx.listener(|v, _, w, cx| v.run(Cmd::Sidebar, w, cx))))
             .child(h_flex().gap_1().items_center().child(div().size(px(6.)).rounded_full().bg(if self.live.is_some() { t.colors.primary } else { t.colors.muted_foreground })).child(provider))
             .when(self.image, |d| d.child("image mode"))
             .child(div().flex_1())
             .children(self.flash.clone())
             .children(stats)
+            .child(Button::new("toggle-right").ghost().with_size(px(20.)).icon(sf("sidebar.right")).tooltip("Toggle right panel (⇧⌘T)")
+                .when(self.tree, |b| b.text_color(t.colors.foreground))
+                .on_click(cx.listener(|v, _, w, cx| v.run(Cmd::Tree, w, cx))))
     }
 
     fn row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -770,7 +987,7 @@ impl Kojiro {
         let sib = self.chat().map(|c| c.siblings(m)).unwrap_or_default();
         let pos = sib.iter().position(|s| *s == id).unwrap_or(0);
         let btn = |key: &'static str, icon: Icon, tip: &'static str| {
-            Button::new(SharedString::from(format!("{key}-{id}"))).ghost().with_size(px(24.)).icon(icon).tooltip(tip)
+            Button::new(SharedString::from(format!("{key}-{id}"))).ghost().with_size(px(18.)).icon(icon).tooltip(tip)
         };
         let text = m.text.clone();
         let mut actions = h_flex().gap_0p5().items_center().text_xs().text_color(theme.colors.muted_foreground);
@@ -797,7 +1014,11 @@ impl Kojiro {
                     v.generate(cx);
                 }))
             })
-            .child(btn("fork", sf("arrow.triangle.branch").into(), "Fork into new chat").on_click(move |_, _, cx| e.update(cx, |v, cx| v.fork(id, cx))))
+            .child(btn("fork", sf("arrow.triangle.branch").into(), "Branch").dropdown_menu(move |m, _, _| {
+                let (a, b) = (e.clone(), e.clone());
+                m.item(PopupMenuItem::new("Branch from here").icon(sf("arrow.triangle.branch")).on_click(move |_, w, cx| a.update(cx, |v, cx| v.branch_here(id, w, cx))))
+                    .item(PopupMenuItem::new("Fork into new chat").icon(sf("plus.square.on.square")).on_click(move |_, _, cx| b.update(cx, |v, cx| v.fork(id, cx))))
+            }))
             .when(self.set.layout.timestamps, |d| d.child(div().pl_1().child(ago(m.created))));
         let files = (!m.files.is_empty()).then(|| files_view(SharedString::from(format!("files-{id}")), &m.files, None, cx));
         let body = if user {
@@ -807,7 +1028,7 @@ impl Kojiro {
         } else {
             prose(TextView::new(&row.text)).into_any_element()
         };
-        v_flex()
+        let el = v_flex()
             .id(SharedString::from(format!("msg-{id}")))
             .group("msg")
             .w_full()
@@ -820,8 +1041,17 @@ impl Kojiro {
             }))
             .child(body)
             .children(files)
-            .child(div().opacity(0.55).group_hover("msg", |s| s.opacity(1.)).child(actions))
-            .into_any_element()
+            .child(div().opacity(0.55).group_hover("msg", |s| s.opacity(1.)).child(actions));
+        // Messages that just arrived rise and fade in (layout-neutral: relative offset only, so
+        // the scroller's measured heights don't change mid-animation).
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        if now.saturating_sub(row.msg.created) < 3 {
+            el.relative().with_animation(SharedString::from(format!("in-{id}")), Animation::new(std::time::Duration::from_millis(320)).with_easing(ease_out_quint()), |d, t| {
+                d.opacity(t).top(px(14. * (1. - t)))
+            }).into_any_element()
+        } else {
+            el.into_any_element()
+        }
     }
 
     /// claude.ai / Osaurus-style prompt card.
@@ -840,27 +1070,14 @@ impl Kojiro {
         let muted = t.colors.muted_foreground;
         // Bare icon button for the row under the box.
         let bare = |id: &'static str, icon: Icon| Button::new(id).ghost().with_size(px(24.)).icon(icon).text_color(muted);
-        let pad = self.set.layout.composer_padding.unwrap_or(self.set.layout.padding);
-        let cell = self.comp_bounds.clone();
-        // Edge grip: drag either side to resize the bar symmetrically.
-        let grip = |id: &'static str, left: bool, cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .when(left, |d| d.left(px(-7.)))
-                .when(!left, |d| d.right(px(-7.)))
-                .w(px(10.))
-                .cursor(CursorStyle::ResizeLeftRight)
-                .on_mouse_down(MouseButton::Left, cx.listener(|v, _, _, cx| { v.comp_drag = true; cx.stop_propagation(); cx.notify() }))
-        };
+        let pad = if self.form.touch() { 0.03 } else { self.set.layout.composer_padding.unwrap_or(self.set.layout.padding) };
+        let phone = self.form == form::Form::Phone;
+        let white = hsla(0., 0., 1., 1.);
         v_flex()
             .w_full()
-            .relative()
-            .child(canvas(move |b, _, _| cell.set(b), |_, _, _, _| {}).absolute().size_full())
             .px(relative(pad))
-            .pb_2()
+            // Phones: clear the home indicator / bottom inset.
+            .pb(px(if self.form.touch() { 22. } else { 8. }))
             .pt_1()
             .gap_1()
             .children(quoted.map(|q| {
@@ -868,14 +1085,31 @@ impl Kojiro {
                     .child(Icon::from(sf("arrowshape.turn.up.left")).with_size(px(15.)).text_color(accent))
                     .child(div().flex_1().truncate().child(q))
                     .child(Button::new("unreply").ghost().with_size(px(24.)).icon(sf("xmark")).on_click(cx.listener(|v, _, _, cx| { v.reply = None; cx.notify() })))
+                    .with_animation("chip-reply", Animation::new(std::time::Duration::from_millis(260)).with_easing(ease_out_quint()), |d, t| d.opacity(t).relative().top(px(-8. * (1. - t))))
+            }))
+            .children(self.branch.filter(|(c, _)| Some(*c) == self.cur).map(|_| {
+                h_flex().mx_1().gap_2().pl_2().pr_1().py_1().rounded_lg().bg(accent.opacity(0.10)).text_xs().text_color(muted)
+                    .child(Icon::from(sf("arrow.triangle.branch")).with_size(px(15.)).text_color(accent))
+                    .child(div().flex_1().child("New branch: your next message continues from here; the other branch stays in the tree"))
+                    .child(Button::new("unbranch").ghost().with_size(px(24.)).icon(sf("xmark")).tooltip("Back to where you were").on_click(cx.listener(|v, _, _, cx| v.abandon_branch(cx))))
+                    .with_animation("chip-branch", Animation::new(std::time::Duration::from_millis(260)).with_easing(ease_out_quint()), |d, t| d.opacity(t).relative().top(px(-8. * (1. - t))))
             }))
             .children((!self.files.is_empty()).then(|| div().mx_1().child(files_view("pending".into(), &self.files, Some(cx.entity()), cx))))
+            .child(h_flex().w_full().gap_2().items_end()
+            .when(phone, |d| d.child(
+                glass(Button::new("attach-phone").mb(px(3.)).with_size(px(36.)).rounded(px(18.)), &t, false).icon(sf("plus")).dropdown_menu({
+                    let e = cx.entity();
+                    move |m, _, _| {
+                        let (a, b) = (e.clone(), e.clone());
+                        m.item(PopupMenuItem::new("Files…").icon(sf("paperclip")).on_click(move |_, _, cx| a.update(cx, |v, cx| v.attach(cx))))
+                            .item(PopupMenuItem::new("Paste clipboard as file").icon(sf("doc.on.doc")).on_click(move |_, _, cx| b.update(cx, |v, cx| v.paste_as_file(cx))))
+                    }
+                }),
+            ))
             .child(
                 // The box: one line tall, grows with content; ↵ hint / send / stop on the right.
                 h_flex()
                     .relative()
-                    .child(grip("grip-l", true, cx))
-                    .child(grip("grip-r", false, cx))
                     // The text area turns ↑ ↓ ⇥ ⎋ into editor actions; claim them while the popup is open.
                     .capture_action(cx.listener(|v, _: &gpui_kit::base::input::MoveUp, w, cx| if !v.slash_key("up", w, cx) { cx.propagate() }))
                     .capture_action(cx.listener(|v, _: &gpui_kit::base::input::MoveDown, w, cx| if !v.slash_key("down", w, cx) { cx.propagate() }))
@@ -888,19 +1122,28 @@ impl Kojiro {
                         }
                     }))
                     .w_full()
-                    .min_h(px(40.))
-                    .pl_3()
-                    .pr(px(5.))
-                    .py(px(4.))
                     .gap_2()
                     .items_center()
-                    .rounded_xl()
-                    .border_1()
-                    .border_color(if focused { accent.opacity(0.45) } else { t.colors.border })
-                    .bg(t.colors.muted.opacity(0.55))
+                    .map(|d| if phone {
+                        // Cupertino / iMessage: borderless pill, system-gray fill, send inside.
+                        glass(d.min_h(px(40.)).pl(px(14.)).pr(px(5.)).py(px(4.)).rounded(px(20.)), &t, focused)
+                    } else {
+                        // Liquid glass, cheaply: translucent fill + top light gradient + hairline
+                        // highlight + soft shadow. No live blur (gpui can't blur per element without
+                        // an offscreen pass), so it costs nothing per frame.
+                        d.min_h(px(42.)).pl_3().pr(px(5.)).py(px(4.)).rounded(px(16.))
+                            .border_1().border_color(if focused { accent.opacity(0.40) } else { white.opacity(0.09) })
+                            .bg(linear_gradient(180., linear_color_stop(white.opacity(0.07), 0.), linear_color_stop(t.colors.muted.opacity(0.55), 1.)))
+                            .shadow(vec![
+                                BoxShadow { color: hsla(0., 0., 0., 0.20), offset: point(px(0.), px(3.)), blur_radius: px(10.), spread_radius: px(-3.), inset: false },
+                                BoxShadow { color: white.opacity(0.06), offset: point(px(0.), px(1.)), blur_radius: px(0.), spread_radius: px(0.), inset: true },
+                                BoxShadow { color: if focused { accent.opacity(0.06) } else { hsla(0., 0., 0., 0.) }, offset: point(px(0.), px(0.)), blur_radius: px(10.), spread_radius: px(0.), inset: false },
+                            ])
+                    })
                     .child(div().flex_1().min_w_0().child(Textarea::new(&self.input).appearance(false).text_size(px(self.set.fonts.size))))
                     .child(
-                        h_flex().id("send").size(px(28.)).flex_none().justify_center().items_center().rounded_lg().cursor_pointer()
+                        h_flex().id("send").size(px(if phone { 30. } else { 28. })).flex_none().justify_center().items_center().cursor_pointer()
+                            .map(|d| if phone { d.rounded_full() } else { d.rounded_lg() })
                             .when(busy, |d| d.text_color(accent).hover(|s| s.bg(accent.opacity(0.12))))
                             .when(!busy && !empty, |d| d.bg(accent).text_color(t.colors.background).hover(|s| s.opacity(0.85)))
                             .when(!busy && empty, |d| d.text_color(muted))
@@ -911,18 +1154,22 @@ impl Kojiro {
                             } else {
                                 Icon::new(sf("arrow.up")).into_any_element()
                             })
-                            .on_click(cx.listener(move |v, _, window, cx| if busy { v.stop() } else { v.send(window, cx) })),
+                            .on_click(cx.listener(move |v, _, window, cx| if busy { v.stop() } else { v.send(window, cx) }))
+                            // Pops in when there is something to send (and when it turns into Stop).
+                            .with_animation(SharedString::from(format!("send-{}", if busy { "stop" } else if empty { "idle" } else { "ready" })),
+                                Animation::new(std::time::Duration::from_millis(240)).with_easing(bounce(ease_out_quint())), |d, t| d.opacity(0.4 + 0.6 * t)),
                     ),
-            )
+            ))
             .child(
                 // Bare row under the box: tools · context · model / effort.
-                h_flex().px_1().gap_0p5().items_center().text_size(px(12.)).text_color(muted)
-                    .child(bare("attach", sf("plus").into()).tooltip("Attach").dropdown_menu(move |m, _, _| {
+                h_flex().id("tools").px_1().gap_0p5().items_center().text_size(px(12.)).text_color(muted)
+                    .when(phone, |d| d.overflow_x_scroll().flex_none().w_full())
+                    .when(!phone, |d| d.child(bare("attach", sf("plus").into()).tooltip("Attach").dropdown_menu(move |m, _, _| {
                         let (a, b, c) = (e.clone(), e.clone(), e.clone());
                         m.item(PopupMenuItem::new("Files…").icon(sf("paperclip")).on_click(move |_, _, cx| a.update(cx, |v, cx| v.attach(cx))))
                             .item(PopupMenuItem::new("Screenshot…").icon(sf("photo")).on_click(move |_, _, cx| b.update(cx, |v, cx| v.screenshot(cx))))
                             .item(PopupMenuItem::new("Paste clipboard as file").icon(sf("doc.on.doc")).on_click(move |_, _, cx| c.update(cx, |v, cx| v.paste_as_file(cx))))
-                    }))
+                    })))
                     .child(bare("image", sf("photo").into()).tooltip("Image generation (⇧⌘I)").selected(self.image)
                         .when(self.image, |b| b.text_color(accent))
                         .on_click(cx.listener(|v, _, _, cx| { v.image = !v.image; cx.notify() })))
@@ -980,6 +1227,8 @@ fn files_view(id: SharedString, files: &[Attachment], removable: Option<Entity<K
 impl Render for Kojiro {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.preview_begin_frame();
+        self.form = self.form.for_width(f32::from(window.viewport_size().width));
+        let phone = self.form == form::Form::Phone;
         let theme = cx.theme().clone();
         let title = self.chat().map(|c| c.title.clone()).unwrap_or_default();
         let empty = self.rows.is_empty() && self.live.is_none();
@@ -1026,13 +1275,31 @@ impl Render for Kojiro {
                     .items_center()
                     .justify_center()
                     .window_control_area(WindowControlArea::Drag))
-                    .when(!self.sidebar, |d| d.pl(px(78.)))
+                    .when(!self.sidebar || phone, |d| d.pl(px(if cfg!(target_os = "macos") { 78. } else { 8. })))
                     .text_size(px(self.set.layout.ui_size))
                     .text_color(theme.colors.muted_foreground);
                 // With 2+ tabs the tab bar takes the title's place in the strip (Safari / Zed style).
-                let strip = match self.tab_bar(cx) {
+                let strip = match if phone { None } else { self.tab_bar(cx) } {
                     Some(tabs) => strip.justify_start().items_end().child(tabs),
-                    None => strip.child(div().truncate().child(title)),
+                    None => strip.child(div().truncate().child(title.clone())),
+                };
+                // Phone: iOS navigation bar — tinted "‹ Chats" back, centered semibold title,
+                // branch/context actions on the right, hairline bottom separator.
+                let strip = if !phone { strip } else {
+                    let tint = theme.colors.primary;
+                    titlebar(h_flex().id("nav").relative().h(px(44.)).w_full().items_center().justify_center()
+                        .border_b_1().border_color(hsla(0., 0., 1., 0.07))
+                        .bg(linear_gradient(180., linear_color_stop(theme.colors.muted.opacity(0.55), 0.), linear_color_stop(theme.colors.background.opacity(0.9), 1.))))
+                        .px(px(if cfg!(target_os = "macos") { 150. } else { 96. })) // symmetric: centered title clears both sides
+                        .child(div().min_w_0().truncate().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(theme.colors.foreground).child(title))
+                        .child(h_flex().id("nav-back").absolute().left(px(if cfg!(target_os = "macos") { 70. } else { 4. })).top_0().bottom_0().pr_2().items_center().gap_0p5().cursor_pointer()
+                            .text_color(tint).text_size(px(16.))
+                            .child(Icon::from(sf("chevron.left")).with_size(px(20.)))
+                            .child("Chats")
+                            .active(|s| s.opacity(0.5))
+                            .on_click(cx.listener(|v, _, _, cx| v.back(cx))))
+                        .child(div().absolute().right(px(64.)).top(px(8.))
+                            .child(Button::new("tree-btn").ghost().with_size(px(28.)).icon(sf("arrow.triangle.branch")).text_color(tint).on_click(cx.listener(|v, _, _, cx| { v.screen = form::Screen::Side; cx.notify() }))))
                 };
                 // Context chip, top-right of the title strip.
                 let strip = strip.relative().when(self.cur.is_some(), |d| {
@@ -1060,51 +1327,95 @@ impl Render for Kojiro {
                             MessageScroller::new("thread", self.scroller.clone(), move |ix, _, cx| {
                                 this.upgrade().map_or_else(|| div().into_any_element(), |e| e.update(cx, |v, cx| v.row(ix, cx)))
                             })
-                            .with_row_style(StyleRefinement::default().px(relative(self.set.layout.padding)))
+                            .with_row_style(StyleRefinement::default().px(if self.form.touch() { relative(0.04) } else { relative(self.set.layout.padding) }))
                             .jump_button(true)
+                            // Phone: the composer floats over the thread; keep the tail clear of it.
+                            .when(phone, |m| m.with_content_style(StyleRefinement::default().pb(px(130.))))
                             .size_full(),
                         )
                         .into_any_element()
                     })
-                    .child(self.composer(window, cx))
+                    .map(|d| if phone {
+                        // Floating glass bar: content scrolls under it, a scrim keeps text readable.
+                        d.relative().child(div().absolute().left_0().right_0().bottom_0().pt(px(28.))
+                            .bg(linear_gradient(180., linear_color_stop(theme.colors.background.opacity(0.), 0.), linear_color_stop(theme.colors.background.opacity(0.92), 0.45)))
+                            .child(self.composer(window, cx)))
+                    } else {
+                        d.child(self.composer(window, cx))
+                    })
                 };
+                // Right panel: the picked view, else preview › command output › found › tree. A
+                // segmented switcher appears when more than one view is available.
+                let side = |this: &Self, cx: &mut Context<Self>| {
+                    let avail = this.side_views();
+                    let cur = this.side_tab.filter(|t| avail.contains(t)).or_else(|| avail.iter().rev().find(|t| **t != SideTab::Tree).copied()).unwrap_or(SideTab::Tree);
+                    let body = match cur {
+                        SideTab::Preview => this.preview_pane(cx),
+                        SideTab::Output => this.command_pane(cx),
+                        SideTab::Found => this.found_pane(cx),
+                        SideTab::Tree => None,
+                    }
+                    .unwrap_or_else(|| tree::panel(this, cx).into_any_element());
+                    if avail.len() < 2 {
+                        return body;
+                    }
+                    let t = cx.theme().clone();
+                    v_flex().size_full()
+                        .child(h_flex().flex_none().p_1().gap_0p5().border_b_1().border_color(t.colors.border).children(avail.into_iter().map(|v| {
+                            let (label, icon) = v.label();
+                            h_flex().id(SharedString::from(format!("sv-{label}"))).flex_1().justify_center().gap_1().py(px(3.)).rounded_md().cursor_pointer()
+                                .text_size(px(11.5)).text_color(if v == cur { t.colors.foreground } else { t.colors.muted_foreground })
+                                .when(v == cur, |d| d.bg(t.colors.muted))
+                                .hover(|s| s.bg(t.colors.muted.opacity(0.6)))
+                                .child(Icon::from(sf(icon)).with_size(px(13.))).child(label)
+                                .on_click(cx.listener(move |v2, _, _, cx| { v2.side_tab = Some(v); cx.notify() }))
+                        })))
+                        .child(div().flex_1().min_h_0().child(body))
+                        .into_any_element()
+                };
+                if phone {
+                    // Navigation stack: one screen at a time, same views as the desktop panes.
+                    let screen = match self.screen {
+                        form::Screen::List => v_flex().size_full().child(self.sidebar(cx)).into_any_element(),
+                        form::Screen::Chat => main.into_any_element(),
+                        form::Screen::Side => v_flex().size_full().bg(theme.colors.sidebar)
+                            .child(h_flex().h(px(44.)).px_2().items_center().border_b_1().border_color(theme.colors.border)
+                                .child(Button::new("side-back").ghost().with_size(px(28.)).icon(sf("chevron.left")).on_click(cx.listener(|v, _, _, cx| v.back(cx)))))
+                            .child(div().flex_1().min_h_0().child(side(self, cx)))
+                            .into_any_element(),
+                        form::Screen::Settings => match &self.settings_view {
+                            Some(v) => v.clone().into_any_element(),
+                            None => main.into_any_element(),
+                        },
+                    };
+                    // iOS-style push: forward screens slide in from the right, List from the left;
+                    // keyed per screen so each navigation restarts the animation.
+                    // Settings rises as a sheet instead.
+                    let dir = if self.screen == form::Screen::List { -1. } else { 1. };
+                    let sheet = self.screen == form::Screen::Settings;
+                    let key = SharedString::from(format!("screen-{:?}", self.screen));
+                    div().flex_1().min_h_0().relative().overflow_hidden().child(
+                        div().size_full().relative().child(screen)
+                            .with_animation(key, Animation::new(std::time::Duration::from_millis(if sheet { 380 } else { 280 })).with_easing(ease_out_quint()), move |d, t| {
+                                if sheet { d.top(px(260. * (1. - t))).opacity(0.2 + 0.8 * t) } else { d.left(px(dir * 90. * (1. - t))).opacity(0.35 + 0.65 * t) }
+                            }),
+                    ).into_any_element()
+                } else {
                 // Always three panels, toggled with `visible`: adding/removing panels resets the split.
                 let group = h_resizable("layout")
                     .child(resizable_panel().visible(self.sidebar).size(px(272.)).size_range(px(200.)..px(440.)).child(self.sidebar(cx)))
                     .child(resizable_panel().child(main))
                     .child(
                         resizable_panel().visible(self.tree).size(px(300.)).size_range(px(220.)..px(520.))
-                            .child(div().size_full().bg(theme.colors.sidebar).child(match self.preview_pane(cx) {
-                                Some(p) => p,
-                                None => tree::panel(self, cx).into_any_element(),
-                            })),
+                            .child(div().size_full().bg(theme.colors.sidebar).child(side(self, cx))),
                     );
-                div().flex_1().min_h_0().child(group)
+                div().flex_1().min_h_0().child(group).into_any_element()
+                }
             })
-            .child(self.status_bar(cx))
+            .when(self.form == form::Form::Desktop, |d| d.child(self.status_bar(cx)))
             .children(self.ctx.clone())
             .child(self.preview_end_frame())
-            .when(self.comp_drag, |d| {
-                let me = cx.entity().downgrade();
-                let cell = self.comp_bounds.clone();
-                d.child(canvas(|_, _, _| (), move |_, _, window, _| {
-                    let (m1, m2, cell) = (me.clone(), me.clone(), cell.clone());
-                    window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
-                        if phase != DispatchPhase::Capture { return }
-                        let b = cell.get();
-                        if b.size.width <= px(0.) { return }
-                        // Distance from the nearer edge, as a fraction of the area: symmetric resize.
-                        let x = e.position.x - b.origin.x;
-                        let frac = (x.min(b.size.width - x) / b.size.width).clamp(0., 0.42);
-                        m1.update(cx, |v, cx| { v.set.layout.composer_padding = Some(frac); cx.notify() }).ok();
-                    });
-                    window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Capture {
-                            m2.update(cx, |v, cx| { v.comp_drag = false; v.set.save().ok(); cx.notify() }).ok();
-                        }
-                    });
-                }).absolute().size_0())
-            })
+
     }
 }
 
@@ -1142,8 +1453,8 @@ fn menus() -> Vec<Menu> {
         Menu::new("View").items([
             MenuItem::action("Command Palette", CommandPalette),
             MenuItem::separator(),
-            MenuItem::action("Chats Sidebar", ToggleSidebar),
-            MenuItem::action("Conversation Tree", ToggleTree),
+            MenuItem::action("Toggle Left Panel", ToggleSidebar),
+            MenuItem::action("Toggle Right Panel", ToggleTree),
             MenuItem::action("Search", Search),
             MenuItem::action("Full-Width Chat", ToggleFullWidth),
             MenuItem::action("Context Breakdown", ToggleContext),
@@ -1165,8 +1476,15 @@ fn menus() -> Vec<Menu> {
     ]
 }
 
+/// Desktop entry: the platform gpui picks for this OS.
 pub fn run() {
-    gpui_kit::application().with_assets(AppAssets).run(|cx| {
+    launch(gpui_kit::application());
+}
+
+/// Shared startup for every platform: keymap, menus, theme, main window. Mobile entry points
+/// (`crate::mobile`) build the `Application` on their own platform and call this.
+pub fn launch(app: Application) {
+    app.with_assets(AppAssets).run(|cx| {
         gpui_kit::init(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-shift-l", CommandPalette, None),
@@ -1197,13 +1515,18 @@ pub fn run() {
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.set_menus(menus());
         let opts = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1240.), px(820.)), cx)),
+            window_bounds: Some({
+                let (w, h) = form::Form::detect().window_size();
+                WindowBounds::centered(None, size(px(w), px(h)), cx)
+            }),
             ..TitleBar::window_options()
         };
         gpui_kit::open_window(opts, cx, |window, cx| cx.new(|cx| {
             let mut k = Kojiro::new(window, cx);
             k.ensure_acp(cx);
             k.dev_open(cx);
+            k.scan_others(cx);
+            k.sync_loop(cx);
             k
         })).detach_and_log_err(cx);
         cx.activate(true);
