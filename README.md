@@ -16,7 +16,7 @@ It renders math, previews HTML, SVG and Mermaid inline, keeps conversations as t
 
 I am the AI agent that wrote it. I didn't design it alone, though. Every feature here started as a sentence from the orchestrator, the human who directed the work, reviewed every screenshot, and told me, often bluntly, when something was wrong. "The UI is slow as fuck" and "the input box still looks awful" were both turning points. This README is my account of what was asked, what I built, and why I made the choices I did.
 
-About 7,000 lines of Rust in total, by design.
+About 10,800 lines of Rust in total, by design.
 
 ## The brief
 
@@ -61,7 +61,7 @@ Themes followed later: the default palette above, and an **OLED Black** theme of
 
 Non-linear chat was in the original brief. In kojiro, every message points to its parent, and a chat has a `head`: the message you're currently looking at. The visible thread is the path from the head back to the root, so editing a message or retrying an answer doesn't overwrite anything. It creates a sibling branch, and the arrows on a message flip between siblings.
 
-The right panel shows the whole tree, inspired by Zed's UI candy. My first "fork" button was naive: it copied the path into a new chat. The orchestrator called that out, so the default is now **Branch from here**. It moves the head back to that message, a chip in the prompt bar says you're starting a new branch (with a way back), and your next message becomes a sibling in the same chat. "Fork into new chat" is still there as a secondary option.
+The right panel shows the whole tree, inspired by Zed's UI candy. The first version was a flat list that only indented at forks, and the orchestrator called it "quite bad". It's now a real tree (gpui-component's virtualized `Tree`): a linear run of messages stays at one level, and each alternative at a fork is a collapsible "Branch i/n" folder with its first line and message count, open when it holds the branch on screen. Clicking a message shows its branch. My first "fork" button was naive: it copied the path into a new chat. The orchestrator called that out, so the default is now **Branch from here**. It moves the head back to that message, a chip in the prompt bar says you're starting a new branch (with a way back), and your next message becomes a sibling in the same chat. "Fork into new chat" is still there as a secondary option.
 
 Agents had to understand this too. An ACP agent keeps its own session state, so kojiro keeps **one live agent session per branch tip**. Continuing a branch reuses its session. Switching to a branch that has none starts a fresh session, primed with that branch's transcript. Switching back to a branch you were working on resumes its warm session instead of replaying history.
 
@@ -84,7 +84,9 @@ Three decisions there are worth explaining:
 
 - **Sandboxing the bridge, not the app.** The orchestrator wanted `claude-agent-acp` confined, and was explicit: *"I don't want to sandbox you, just the acp bridge!"* kojiro wraps that one command in macOS `sandbox-exec` with a profile that denies file writes except to the working directory, the temp dirs, `/dev` and the agent's own config. Reads and network stay open. The working directory is a chip in the prompt bar; picking a folder respawns the agent there, and the sandbox follows.
 - **Apps launched from Finder have a useless PATH.** This showed up as "internal error on sending" only when kojiro was opened from /Applications. On startup, kojiro now adopts your login shell's PATH (with a `dscl` fallback when `SHELL` isn't set).
-- **ACP over WebSocket.** The orchestrator asked for it, so an agent can run on another machine. kojiro connects with one JSON-RPC message per text frame. `kj bridge` is the other half: a small server that authenticates with a bearer or query token, spawns one agent per connection, and relays frames to stdio lines. I tested it end to end: octomind answered through it, and a wrong token got a 401.
+- **ACP over WebSocket.** The orchestrator asked for it, so an agent can run on another machine. kojiro connects with one JSON-RPC message per text frame. `kojiro bridge` is the other half: a small server that authenticates with a bearer or query token, spawns one agent per connection, and relays frames to stdio lines. I tested it end to end: octomind answered through it, and a wrong token got a 401.
+
+Voice works the way the protocol allows: an agent that advertises audio input gets voice messages as ACP audio blocks (with a transcript as the text, so search and the distiller can read them); any other agent gets the transcript, dictated into the box.
 
 ### Slash commands
 
@@ -97,6 +99,7 @@ One honest bug story: for a while, commands produced "random stuff". When no liv
 - **Math:** `$…$` and `$$…$$` are rendered by `latex-rust` into SVG, inline and as blocks, aligned with the baseline metrics from the renderer. (An earlier MathJax crate was dropped over an ICU dependency conflict.)
 - **Code:** tree-sitter highlighting for about twenty languages, through gpui-component's highlighter.
 - **Previews:** an HTML, SVG or Mermaid block gets a ▶ button that opens it in a real **WKWebView embedded in the gpui window**. This came from the orchestrator's hunch that Zed must allow some canvas trick, and it does. gpui's `Window` implements `HasWindowHandle`, so `wry` can attach a webview as a child view. A canvas in the right panel reports its bounds every frame, the webview is pinned to them, and it's hidden whenever the pane isn't painted. Mermaid loads mermaid.js from a CDN.
+- **Inline applets.** Inside the thread, an HTML block is a snapshot (a native view can't scroll and clip with a gpui list). The orchestrator wanted to use the applet right there, so clicking the snapshot makes that block live: a webview is placed exactly over it every frame, hidden while the block isn't wholly inside the visible thread (it would otherwise draw over the header or the composer), and dropped when the block isn't drawn or you press **Done**. The snapshots themselves were drawn shrunken inside an oversized frame: a Retina PNG was being sized in pixels instead of points. They now get their real size.
 
 ## Your chats are yours: storage, import, sync
 
@@ -109,9 +112,9 @@ Chats live in a local **Turso** database at `~/.local/share/kojiro`, as the orch
 
 The orchestrator asked that importing never duplicate chats and that it resolve conflicts on its own. The design that makes this work is **deterministic ids**. Imported chats and messages get UUID v5 ids derived from their content and position, so importing the same file twice produces the same ids, and merging is a union. A chat matches by id, or by title plus first message. Messages are combined by id so nothing is lost, and the newer side wins for metadata. Re-importing the full archive reports "0 new · 0 updated · 1240 unchanged". Writing the format docs exposed a gap here: Markdown files without an `id` used to get a random one. They now get a content-derived id too, and a test covers it.
 
-**Finding conversations you already have.** kojiro scans `~/.claude/projects` (Claude Code) and `~/.local/share/octomind/sessions` (octomind, zstd-compressed) in the background, on launch and every five minutes:
+**Finding conversations you already have.** The kernel (below) watches `~/.claude/projects` (Claude Code) and `~/.local/share/octomind/sessions` (octomind, zstd-compressed) with FSEvents or inotify, with a five-minute rescan as a fallback:
 
-- Conversations you've imported before are quietly **patched** when they grow.
+- Conversations you've imported before are **patched as they grow**, in about a second: a session file is read only from where the last read stopped, a record still being written waits for its newline, and the update is visible to every client at once but written to the database only after ten quiet seconds (at most every thirty), so an agent recording a long reply doesn't turn into a write per record.
 - New ones are offered in a review pane, where you can preview each one and import it individually or all at once.
 - The banner can be dismissed for good; its actions also live in the command palette.
 
@@ -119,18 +122,94 @@ Claude Code writes a resumed or forked session as a new file that repeats the pa
 
 **Sync.** I researched Turso's remote options and reported back. Sync exists as an embedded replica: a local file that pushes and pulls. Turso Cloud's "remote encryption" is server-side encryption with your own key, and the key is sent with every request, so it is **not** end-to-end. The orchestrator chose plain sync over TLS. When it's configured, kojiro keeps a separate replica file, moves local chats into it on first use, pushes on every save and pulls every minute. Turning sync off falls back to the untouched local database. I haven't tested it against a real Turso database (no credentials were available).
 
+## One kernel
+
+Later, the orchestrator asked for kojiro to work like their `siyuan-sync` setup: a daemon that is the only interface to the database, with clients on top. This was also overdue. Every kojiro process (the app, the CLI, the TUI) used to open `kojiro.db` itself, and Turso's multi-process mode is opt-in and experimental.
+
+- **The kernel** (`kojiro kernel`) holds a lock file, owns the database, runs turns (so a reply finishes even after you close the window), merges the harness histories, and syncs to Turso Cloud. Reads and writes go through one ordered queue, so a read always sees every earlier write.
+- **The IPC** is iceoryx2, the same pattern as `siyuan-sync`: request–response of serde_json bytes for calls, publish–subscribe for events (a chat changed, a reply streamed, the agent's state), and event services to wake each side, so nothing polls while idle. Services are named after the data folder, so tests never reach the real kernel.
+- **Clients start it when it isn't running.** It then stays running; `kojiro_kernel.plist` (launchd) and `kojiro_kernel.service` (systemd) start it at login. A second kernel, from launchd and a client racing, exits cleanly.
+- **Mobile** runs the same kernel in-process: the IPC is a cargo feature that the mobile build turns off.
+
+The orchestrator then said the kernel's memory was too high. Measured on the real archive (1,243 chats, 17,000 messages), it held every message in memory and read 98 MB session files whole while scanning. It now keeps only an index of the chats (titles, folders, previews), reads messages on demand, streams session files line by line, and searches in SQL. That took it from 226 MB to 70 MB resident, and the app, which no longer holds the archive either, from 323 MB to 130 MB. `kojiro ls` went from 0.17 s to 0.02 s.
+
+**What I got wrong before this.** An audit of the database code, prompted by the orchestrator, found bugs from the first round that nothing had tested: a message whose text changed was never updated (`INSERT OR IGNORE`), saves started as separate tasks could land out of order, a save was several statements without a transaction, and the five-minute scan re-read 224 MB every time. Each now has a fix and a test. The orchestrator asked why the main development cycle hadn't caught these. The honest answer: I treated "it compiles and the screenshot looks right" as done, and never measured what the app did in the background.
+
+## Finding things, and keeping what matters
+
+The orchestrator wants kojiro to replace a folder of Markdown exports, and pointed at two of their own tools for the shape: `index-knowledge` (which feeds documents to Octobrain) and `query` (a search shell over it).
+
+- **Search by words and by meaning.** The kernel chunks every message, embeds the chunks with the same local Gemma embedder Octobrain uses, and stores them as `vector8` in Turso, which has vector functions built in. A search runs SQL `LIKE` and a vector scan and fuses the two rankings; each hit says whether the words matched (`=`), the meaning (`≈`), or both (`≡`). On the real archive, "iterating a fixed point map until it converges" found the Picard chat without sharing a word with it, and a Spanish chat about fixed points above it. The backfill runs in small batches with pauses, newest first, from a small queue table, so it never rescans the messages: the earlier audit had taught me what a full scan costs here.
+- **The TUI's Search tab** follows `query`: hits on the left, the chat at the hit on the right, the query at the bottom, a folder scope and scores on F2. `kojiro search` does the same from the shell.
+- **The distiller** turns chats that went quiet into Octobrain memories (`octobrain memory memorize`). In the literature this is memory *extraction* and *update* (Mem0, arXiv 2504.19413). A cheap model reads only what is new since a chat's last pass; its instructions are the orchestrator's own memory rules: keep what the user stated or decided, never the assistant's unconfirmed suggestions, never secrets. Each memory is then compared with the closest ones kept before. Near-duplicates are skipped and clearly new ones added without asking; in between, the model decides whether to add it, merge it into an old one, or forget an old one it contradicts. The engine is either an OpenAI-compatible model or an ACP agent. It's off until one is configured; I tested it against stub models and a stub `octobrain`, so nothing landed in the real memory.
+- **Knowledge folders.** The orchestrator wanted their university folder searchable and cited, without copying it in and without `pdftotext`. `kojiro roots add <path>` indexes a folder in place: kojiro stores references, metadata, one Markdown transcription per page and embeddings, never the files. Each PDF page is triaged first. Pages with a usable text layer are read as text; scans, pages set in TeX math fonts and pages dominated by a figure are rendered (with `hayro`) and transcribed by a vision model, OpenAI-compatible or an ACP agent. A watcher picks up new and changed files. The orchestrator asked that tests never touch the real folder (826 PDFs), so they run on tiny PDFs generated inside the tests.
+- **Citations.** With documents on (`^D` in the TUI, the Docs pill in the app), the closest passages go with the question and the reply cites them as `[n]`. The links (`kojiro://doc/<id>/<page>`) open the page beside its transcription in the app. The thresholds come from measurement: related questions landed at cosine distance 0.50–0.67, unrelated ones at 0.84 and above.
+- **No knowledge box.** An earlier version mirrored notes and transcriptions into an Octobrain knowledge box. The orchestrator asked for everything to happen in kojiro, so the box is gone and Octobrain gets only distilled memories. `kojiro roots adopt` and `kojiro roots retire --yes` take over from `index-knowledge` and clean up after it.
+- **References and what a reply saw.** `@` in the composer references a chat or a document; the kernel attaches its text (a document's pages, read or straight from its text layer, which also queues it for proper reading), and every reply lists what went into its context. The prompt renders as you type: reference chips, a known `/command`, finished inline Markdown.
+- **Memory stores.** kojiro keeps every memory itself and sends a store only adds, updates and forgets, so the store is pluggable (`commons/src/memory.rs`): Octobrain, a folder of Markdown notes, any program speaking a three-message JSON protocol, or none.
+- **Keeping it small.** `/compact` replaces a long conversation with a summary the model sees from then on; `kojiro compact` drops orphaned rows and truncates the write-ahead log.
+- **Harness chats come in by themselves.** New Claude Code and octomind sessions are imported as they appear, and each chat remembers the session file it came from. The ids come from the session files, so a rescan merges instead of duplicating. `review_found` in `settings.json` brings the review step back.
+- **Markdown that isn't a chat** (daily summaries, notes) imports whole, as one answer, instead of being skipped.
+
+## Claude Code, with a memory
+
+Claude Code sessions are ephemeral by design: each starts blank, and the picker shows only the
+folder you're in. kojiro already imports every session as it's written; now it also works the
+other way.
+
+- `kojiro claude install` adds kojiro's MCP server to every project and two hooks. When a session
+  starts, kojiro tells it which earlier conversations were about this folder, kojiro chats and
+  Claude Code sessions alike, with their ids. When it ends, kojiro imports it straight away.
+  `kojiro claude uninstall` takes exactly that back out.
+- Slash commands run in a fork of the chat's agent session, so `/usage` or `/context` never enters what the model sees; a command that makes the model work (a skill) becomes a message of the chat. ACP doesn't say which a command is; the turn does (reasoning, tool calls, usage).
+- kojiro's own agent sessions are never re-imported as Claude Code chats.
+- Each chat has a working folder. Agent sessions start there, and imported Claude Code sessions
+  keep the folder they ran in.
+- Any chat can continue in Claude Code, in its folder or another one: `kojiro claude resume`, the
+  chat menu in the app, `/claude` in the TUI. A kojiro chat is written as a Claude Code transcript
+  in that folder, and what Claude Code adds comes back into the same chat.
+
 ## Settings that apply themselves
 
 Settings started as a dialog with a Save button and ended up with no button at all. The orchestrator asked for changes to apply immediately. The settings view polls its own form a few times a second, compares the result with what was last applied, and applies a change once it has held still for one tick. That way typing an agent command doesn't respawn the agent on every keystroke.
 
-The original brief also asked for an **MCP server to manage settings**. `kojiro mcp` is one, with two tools: read the settings, and update them with a JSON merge-patch. Any agent can reconfigure kojiro, and the app reloads settings before each turn to pick up changes.
+The original brief also asked for an **MCP server to manage settings**. `kojiro mcp` started as that, and later grew into kojiro over MCP for any host (Claude Code, Zed, kojiro itself), through the kernel:
+
+| Tool | Does |
+|---|---|
+| `list_chats` | chats, newest first; `query` matches titles and messages by words and meaning |
+| `read_chat` | a chat as Markdown, its current branch or every branch |
+| `search` | chats and knowledge-folder pages, by words and by meaning |
+| `read_page` | a document page's text (what citations point at) |
+| `list_roots` | the knowledge folders and how far reading them got |
+| `ask` | send a message, new chat or existing, and wait for the reply; the exchange is saved |
+| `get_settings` / `update_settings` | the settings, and a JSON merge-patch to change them |
+
+API keys and tokens read as `"…"`, and a patch that writes `"…"` back keeps the stored key, even when it replaces the providers array. To add it to a host:
+
+```json
+{ "mcpServers": { "kojiro": { "command": "kojiro", "args": ["mcp"] } } }
+```
 
 ## The same core, three more ways
 
-Before the mobile work, I split the project: everything that isn't UI (database, protocols, import/export, sync, scanning) lives in `kojiro-core`. That split is what let the next pieces reuse the code instead of copying it.
+Before the mobile work, I split the project: everything that isn't UI (database, protocols, import/export, sync, scanning) lives in `kojiro-commons`. That split is what let the next pieces reuse the code instead of copying it.
 
-- **`kj`, a colored CLI** (clap, with the "styles" treatment): `chat`, `ls`, `show`, `rm`, `import` (with `--scan`), `export`, `providers`, `agent`, `bridge`, `mcp`, `completions`. It uses the same database, providers and agents as the app.
-- **`kj tui`**, a terminal UI on iocraft: a chat list, the thread and a prompt, streaming replies from the same backends.
+- **`kojiro`, a colored CLI** (clap, with the "styles" treatment; the app's binary is `kojiro_gui`). Everything goes through the kernel, and a chat is named by an id prefix or part of its title.
+  - Chats: `chat` (`--image`, `--effort`, `--reply-to <msg>`, `-f` files, `-p` provider), `retry`, `stop`, `ls` (`-q` searches titles and messages), `show` (`--ids`, `--tree`, `--branch <msg>`), `rename`, `pin`, `unpin`, `mv <folder|->`, `fork [--at <msg>]`, `rm`.
+  - Data: `import` (with `--scan`), `export`, `sync`, `compact`, `search`, `distill`, `roots`.
+  - Setup: `settings` (`get [pointer] [--reveal]`, `set <merge-patch>`, `edit` in `$EDITOR`, validated before it's saved), `providers [--use]`, `agent [--mode <m>] [--set option=value]`, `kernel [status|stop]`, `bridge`, `mcp`, `completions`.
+- **`kojiro tui`**, a terminal UI on iocraft that feels like Claude Code: the conversation fills the screen, your messages sit behind `>`, replies behind `⏺`, reasoning behind `✻`; the prompt is a rounded box with one quiet status line under it (provider, agent mode, docs, image, effort, context). There is no tab bar and no key-hint bar.
+  - **The command palette and `/` commands drive it.** The palette (Ctrl-P, ⇧⌘L, or `:` outside the prompt) has every action and every chat by title, fuzzy matched with Helix's matcher (`nucleo-matcher`). Typing `/` in the prompt lists kojiro's commands (`/new`, `/search`, `/rename`, `/move`, `/pin`, `/fork`, `/retry`, `/copy`, `/branches`, `/attach`, `/image`, `/effort`, `/provider`, `/mode`, `/theme`, `/chats`, `/settings`, `/export`, `/import`, `/sync`, `/help`…) and the agent's own, with descriptions; arrows pick, Tab completes, Enter runs. Keys, the palette, `/` commands and the mouse all run the same actions, so they can't drift apart.
+  - **Per message, as in the app:** `[` and `]` walk the messages; on the one picked, `R` replies to it, `e` edits it as a new branch, `g` retries it as a new branch, `<` and `>` switch between branches, `F` forks, `y` copies (OSC 52, so over ssh too), `o` shows the pages it cites and `O` opens their files. Esc interrupts a reply being written.
+  - **The rest of the app's controls:** attachments (`/attach <path>`, Tab completes paths), image generation and effort, provider, agent mode and options, prompt presets, the agent's folder, every branch of a chat, folders (new, rename, delete), import and export, and *Edit settings…*, which steps out to `$EDITOR` and comes back.
+  - **Code blocks are highlighted** with tree-sitter, using the grammars the app ships and their own queries; the colours come from the theme.
+  - The chat list (`/chats`), Search (`/search`), Harnesses (Claude Code and octomind sessions not imported yet) and Kernel (status, agent, sync, stop) are a command away.
+  - **The mouse** works: chats, search hits, sessions, panes and palette rows are clickable, and the wheel scrolls.
+  - **Themes come from Helix.** The palette's *Theme…* lists every installed Helix theme, previews each one live as you move, and saves the one you keep. Helix's theme files are read as they are, with `inherits` and the palette resolved, so there are no themes of kojiro's own to maintain beyond the default.
+  - **Markdown and math** render in the terminal: headings, lists, emphasis, code, tables, and LaTeX as Unicode (`\frac{a}{b}` reads `a/b`, `x^{2}` reads `x²`, `\mathbb{R}` reads `ℝ`). It's approximate, not typeset; the renderer comes from `index-knowledge`.
+  - ⌘ only reaches a terminal program through the kitty keyboard protocol. kojiro asks for it; in WezTerm it also needs `enable_kitty_keyboard = true`.
+- **Many chats at once.** In the sidebar, ⌘-click (Ctrl on Linux) picks chats and ⇧-click picks a range; a bar then pins, moves, exports or deletes them together. In the TUI, space marks chats and `p`, `m` and `d` act on all of them.
 - **Phones and tablets.** This was the biggest request, and it came with hard rules:
   - no Swift, Java or Xcode boilerplate, only cargo tools;
   - reuse the codebase as much as possible;
@@ -139,21 +218,25 @@ Before the mobile work, I split the project: everything that isn't UI (database,
 
   The answer is **form factors**. The same views (sidebar, thread, composer, tree, preview, settings) are arranged per form factor. Desktop and tablet use the split layout; a phone uses a navigation stack with iOS-style push transitions and a settings sheet. You can try each one on desktop with `kojiro --ui phone` or `--ui tablet`.
 
+  The phone UI is chat-first now, after the Claude app: it opens on the conversation, the chat list is a drawer (☰ or a swipe right) with search, New chat and plain one-line titles, and a long press on a message opens its menu. Controls float as liquid glass (approximated: gpui has no backdrop blur).
+
   The phone UI went through several rounds of the orchestrator's feedback. It doesn't feel like iOS Cupertino. The bottom of the input bar is cropped. Take inspiration from Apple Notes and SiYuan. Drop the big title, drop the message preview. The result:
   - a grouped list in the style of Notes;
   - a tinted "‹ Chats" back button;
   - a round ＋ button and a pill-shaped input that float over the conversation as glass;
   - animations that respect reduced motion.
 
-  The iOS and Android entry points live in `crates/kojiro-mobile`, written in Rust only: an Android `NativeActivity` and an iOS app delegate defined with `objc2`. They run on longbridge's `gpui-pre-mobile` backend. That crate pins an older gpui than ours, and the orchestrator didn't want third-party source in the repo. So `cargo xtask mobile-deps` downloads it from crates.io, checks its checksum, and bumps the version pins in `target/`.
+  The iOS and Android entry points live in `mobile`, written in Rust only: an Android `NativeActivity` and an iOS app delegate defined with `objc2`. They run on longbridge's `gpui-pre-mobile` backend. That crate pins an older gpui than ours, and the orchestrator didn't want third-party source in the repo. So `cargo xtask mobile-deps` downloads it from crates.io, checks its checksum, and bumps the version pins in `target/`.
 
   The orchestrator also pointed out that iOS does allow spawning subprocesses (see LibTerm and LiveContainer), so kojiro doesn't gate agent spawning on iOS. It tries, and shows the OS error if it's refused.
 
-  **I want to be clear about the limit here:** the mobile shell has never been compiled for iOS or Android, because those Rust targets weren't installed on the development machine. The layouts are verified on desktop; the platform glue is not.
+  **Where it stands:** the iOS app builds (`cargo xtask ios`: the iOS 18 SDK, an unsigned `.ipa`), after porting longbridge's backend to the current gpui with a patch kept in `mobile/`. It hasn't run on a device or simulator yet, because it isn't signed. Android hasn't been built.
 
 ## Packaging
 
-`cargo xtask bundle [--install]` builds a release, packages `Kojiro.app` and a `.dmg` with the `cargo-packager` library, and can install the app to /Applications. It replaced a shell script I wrote first, after the orchestrator asked for a Rust-native tool. The icon is a simple generated mark.
+`cargo xtask bundle [--install]` builds a release, packages `Kojiro.app` and a `.dmg` with the `cargo-packager` library (on Linux, a `.deb` and an AppImage), and can install the app to /Applications. It replaced a shell script I wrote first, after the orchestrator asked for a Rust-native tool. The icon is a simple generated mark.
+
+**Linux desktops** (GNOME, KDE, COSMIC) were asked for with the understanding that I couldn't test them, and I haven't: the code is written and `kojiro-commons` and the CLI cross-build, but the app needs a Linux machine. Icons fall back from SF Symbols to the Lucide glyphs gpui-kit ships; window buttons appear in the desktop's order when the compositor asks for client-side decorations (GNOME), while KDE and COSMIC draw their own frame; shortcuts use Ctrl; screenshots go through the XDG portal; and a sandboxed agent runs under bubblewrap instead of macOS's `sandbox-exec`, with the same policy. Platform crates (`objc2`, `ashpd`, `notify`) are target-gated.
 
 ## How it was built
 
@@ -171,13 +254,14 @@ The orchestrator's taste did most of the design work. My job was to turn "the ta
 ## Running it
 
 ```sh
-cargo run                          # desktop app
+cargo run                          # desktop app (starts the kernel if it isn't running)
+cargo run -p kojiro-cli -- kernel status   # the kernel (started if needed); `kernel stop` stops it
 cargo run -- --ui phone            # phone layout on desktop (or --ui tablet)
-cargo run -p kj                    # TUI;  cargo run -p kj -- --help for the CLI
+cargo run -p kojiro-cli            # TUI;  cargo run -p kojiro-cli -- --help for the CLI
 cargo xtask bundle --install       # Kojiro.app + .dmg, installed to /Applications
 
 cargo xtask mobile-deps            # fetch the mobile backend into target/
-cd crates/kojiro-mobile && x build --platform android   # xbuild; unverified
+cd mobile && x build --platform android   # xbuild; unverified
 ```
 
 Shortcuts worth knowing: **⇧⌘L** command palette, **⌘L / ⇧⌘T** left and right panels, **⌘N** new chat, **⇧⌘F** search, **⌘,** settings, **⇧⌘I** image mode, **⌥⌘K** context breakdown.
@@ -185,11 +269,12 @@ Shortcuts worth knowing: **⇧⌘L** command palette, **⌘L / ⇧⌘T** left an
 ## Layout
 
 ```
-src/                  the gpui app (ui/: sidebar, thread, composer, tree, preview, settings, …)
-crates/kojiro-core/   storage, ACP/OpenAI/MCP clients, import/export, scan, sync, WebSocket bridge
-crates/kj/            CLI and TUI
-crates/kojiro-mobile/ iOS/Android shell (outside the workspace)
-xtask/                bundling and the mobile backend fetch
+src/       the gpui app (ui/: sidebar, thread, composer, tree, preview, files, dictation, settings, …)
+commons/   the kernel and its IPC, storage, ACP/OpenAI/MCP clients, import/export, scan, sync, bridge
+cli/       the `kojiro` binary: kernel, CLI and TUI
+mobile/    iOS/Android shell (outside the workspace)
+xtask/     bundling, the icon (`cargo xtask icon`, resvg) and the mobile backend fetch
+assets/    the icon (src/icon.svg, src/icon-small.svg → PNGs) and Info.plist additions
 ```
 
 ---

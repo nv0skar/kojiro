@@ -1,0 +1,50 @@
+[package]
+name = "kojiro-cli"
+version = "0.1.0"
+edition = "2024"
+description = "kojiro on the command line: the kernel, the TUI, chat, manage chats, bridge ACP agents over WebSocket"
+
+[[bin]]
+name = "kojiro"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "color", "wrap_help", "env"] }
+clap_complete = "4.6.12"
+futures = "0.3.34"
+iocraft = "0.9.7"
+jiff = "1.1.1"
+serde_json = "1.0.157"
+textwrap = "0.16"
+kojiro-commons = { path = "../commons" }
+owo-colors = "4.4.2"
+tokio = { version = "1.54.1", features = ["full"] }
+uuid = "1.29.3"
+toml = "1.2.3"
+nucleo-matcher = "0.3.1"
+pulldown-cmark = { version = "0.13.6", default-features = false }
+dirs = "7.0.0"
+base64 = "0.23.1"
+# Code blocks: the grammars the app already builds (same versions), highlighted with their queries.
+tree-sitter = "0.27.2"
+tree-sitter-bash = "0.23.3"
+tree-sitter-c = "0.24.2"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-css = "0.23.2"
+tree-sitter-diff = "0.1.0"
+tree-sitter-go = "0.23.4"
+tree-sitter-html = "0.23.2"
+tree-sitter-javascript = "0.23.1"
+tree-sitter-json = "0.24.8"
+tree-sitter-python = "0.23.6"
+tree-sitter-rust = "0.24.2"
+tree-sitter-sequel = "0.3.13"
+tree-sitter-swift = "0.7.4"
+tree-sitter-toml-ng = "0.7.0"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-yaml = "0.7.2"
+tree-sitter-zig = "1.1.2"
+
+[dev-dependencies]
+rmcp = { version = "3.13.0", features = ["client", "transport-child-process"] }

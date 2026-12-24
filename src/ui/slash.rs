@@ -29,13 +29,24 @@ impl Kojiro {
         let text = self.input.read(cx).value();
         let Some(q) = text.strip_prefix('/').filter(|q| !q.contains(char::is_whitespace)) else { return vec![] };
         let q = q.to_lowercase();
-        let all: Vec<Item> = match self.set.provider().map(|p| &p.backend) {
-            Some(b) if b.is_acp() => self.acp_state.commands.iter().map(|c| Item { name: c.name.clone(), description: c.description.clone(), hint: c.hint.clone() }).collect(),
-            _ => skills::skills(self.set.skills_dir.as_deref()).into_iter().map(|s| Item { name: s.name, description: s.description, hint: Some("skill".into()) }).collect(),
-        };
-        let mut v: Vec<Item> = all.into_iter().filter(|i| i.name.to_lowercase().contains(&q)).collect();
+        let mut v: Vec<Item> = self.commands().into_iter().filter(|i| i.name.to_lowercase().contains(&q)).collect();
         v.sort_by_key(|i| !i.name.to_lowercase().starts_with(&q));
         v
+    }
+
+    /// The names of the commands, for the prompt's rendering.
+    pub(super) fn command_names(&self, _: &App) -> Vec<String> {
+        self.commands().into_iter().map(|i| i.name).collect()
+    }
+
+    fn commands(&self) -> Vec<Item> {
+        match self.set.provider().map(|p| &p.backend) {
+            Some(b) if b.is_acp() => self.acp_state.commands.iter().map(|c| Item { name: c.name.clone(), description: c.description.clone(), hint: c.hint.clone() }).collect(),
+            // kojiro's own /compact, then the skills.
+            _ => std::iter::once(Item { name: "compact".into(), description: "Summarize the conversation and continue from the summary".into(), hint: Some("[focus]".into()) })
+                .chain(skills::skills(self.set.skills_dir.as_deref()).into_iter().map(|s| Item { name: s.name, description: s.description, hint: Some("skill".into()) }))
+                .collect(),
+        }
     }
 
     pub(super) fn complete_slash(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -61,6 +72,15 @@ impl Kojiro {
             "down" => self.slash_sel = (self.slash_sel + 1) % items.len(),
             "up" => self.slash_sel = (self.slash_sel + items.len() - 1) % items.len(),
             "tab" => {
+                let name = items[self.slash_sel.min(items.len() - 1)].name.clone();
+                self.complete_slash(&name, window, cx);
+            }
+            "enter" => {
+                // A complete command (`/compact`) sends; a partial one (`/comp`) completes.
+                let typed = self.input.read(cx).value().trim().trim_start_matches('/').to_string();
+                if items.iter().any(|i| i.name == typed) {
+                    return false;
+                }
                 let name = items[self.slash_sel.min(items.len() - 1)].name.clone();
                 self.complete_slash(&name, window, cx);
             }
@@ -102,7 +122,7 @@ impl Kojiro {
                 .bg(t.colors.muted)
                 .shadow_lg()
                 .overflow_hidden()
-                .on_scroll_wheel(cx.listener(move |v, e: &ScrollWheelEvent, _, cx| {
+                .on_scroll(cx.listener(move |v, e: &ScrollEvent, _, cx| {
                     let dy = f32::from(e.delta.pixel_delta(px(20.)).y);
                     if dy.abs() >= 1. {
                         v.slash_sel = if dy < 0. { (v.slash_sel + 1).min(total - 1) } else { v.slash_sel.saturating_sub(1) };
@@ -148,6 +168,12 @@ impl Kojiro {
             Button::new(id).ghost().with_size(px(26.)).text_color(muted).child(div().text_size(px(12.)).child(label))
         };
         let mut out = vec![];
+        // Documents: passages from the knowledge folders go with the question, cited as [n].
+        let cite = self.cite;
+        out.push(pill("cite".into(), if cite { "Docs".into() } else { "No docs".into() })
+            .tooltip(if cite { "Passages from your folders are sent with the question and cited" } else { "Answers without your folders" })
+            .on_click(cx.listener(|v, _, _, cx| { v.cite = !v.cite; cx.notify() }))
+            .into_any_element());
         // Local agent: working directory chip (sandbox writes are confined to it). Picking a
         // folder saves it on the provider and respawns the agent there; ⌥-click resets it.
         if let Some(p) = self.set.provider() && let crate::store::Backend::Acp { cwd, sandbox, .. } = &p.backend {
@@ -157,7 +183,7 @@ impl Kojiro {
             out.push(
                 Button::new("acp-cwd").ghost().with_size(px(26.)).text_color(muted).tooltip(tip)
                     .child(h_flex().gap_1().items_center()
-                        .child(gpui_kit::component::Icon::from(super::sf::sf(if *sandbox { "lock.shield" } else { "folder" })).with_size(px(14.)))
+                        .child(super::sf::sf(if *sandbox { "lock.shield" } else { "folder" }).with_size(px(14.)))
                         .child(div().text_size(px(12.)).max_w(px(140.)).truncate().child(name)))
                     .on_click(cx.listener(|v, e: &ClickEvent, _, cx| {
                         if e.modifiers().alt {

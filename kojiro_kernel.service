@@ -1,0 +1,17 @@
+# The kojiro kernel at login on Linux (systemd user unit). Optional: the app, the `kojiro` CLI and
+# its TUI start it when it isn't running.
+#   cargo install --path cli
+#   cp kojiro_kernel.service ~/.config/systemd/user/kojiro-kernel.service
+#   systemctl --user enable --now kojiro-kernel
+[Unit]
+Description=kojiro kernel: the chat database, turns and harness sync
+
+[Service]
+ExecStart=%h/.cargo/bin/kojiro kernel
+# A clean exit (`kojiro kernel stop`, or another kernel already running) stays stopped.
+Restart=on-failure
+RestartSec=30
+Nice=10
+
+[Install]
+WantedBy=default.target

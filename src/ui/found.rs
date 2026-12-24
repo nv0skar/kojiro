@@ -48,7 +48,7 @@ impl Kojiro {
             self.found_preview = None;
         }
         let title = c.title.clone();
-        self.merge(vec![c]);
+        super::tell(kojiro_commons::proto::Req::Import(vec![c.id]));
         self.flash(format!("Imported “{title}”"), cx);
         if done {
             self.close_side(cx);

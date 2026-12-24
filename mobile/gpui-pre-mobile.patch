@@ -1,0 +1,164 @@
+diff -ruN a/src/ios/display.rs b/src/ios/display.rs
+--- a/src/ios/display.rs	2006-07-24 03:21:28
++++ b/src/ios/display.rs	2026-12-24 01:22:32
+@@ -70,6 +70,11 @@
+         DisplayId::new(self.screen as u64)
+     }
+ 
++    fn refresh_interval(&self) -> Option<std::time::Duration> {
++        // UIScreen.maximumFramesPerSecond would say 120 on ProMotion; 60 is safe everywhere.
++        Some(std::time::Duration::from_secs_f64(1.0 / 60.0))
++    }
++
+     fn uuid(&self) -> Result<Uuid> {
+         // iOS doesn't provide persistent UUIDs for displays like macOS does.
+         // We generate a deterministic UUID based on the screen properties.
+diff -ruN a/src/ios/ffi.rs b/src/ios/ffi.rs
+--- a/src/ios/ffi.rs	2006-07-24 03:21:28
++++ b/src/ios/ffi.rs	2026-12-24 01:22:21
+@@ -558,7 +558,7 @@
+                 },
+                 |_, cx| cx.new(|_| gpui::Empty),
+             )
+-            .expect("Failed to open default window");
++            .detach();
+             cx.activate(true);
+         }
+     });
+diff -ruN a/src/ios/platform.rs b/src/ios/platform.rs
+--- a/src/ios/platform.rs	2006-07-24 03:21:28
++++ b/src/ios/platform.rs	2026-12-24 01:22:32
+@@ -346,6 +346,14 @@
+         Task::ready(Err(anyhow!("Keychain not yet implemented for iOS")))
+     }
+ 
++    fn platform_info(&self) -> gpui::PlatformInfo {
++        gpui::PlatformInfo { os: gpui::OperatingSystem::Ios, target: gpui::PlatformTarget::Native }
++    }
++
++    fn on_displays_changed(&self, _callback: Box<dyn FnMut()>) {
++        // The main screen is the only one an iOS app draws on.
++    }
++
+     fn on_keyboard_layout_change(&self, _callback: Box<dyn FnMut()>) {
+         // iOS handles keyboard layout changes differently
+     }
+diff -ruN a/src/ios/text_system.rs b/src/ios/text_system.rs
+--- a/src/ios/text_system.rs	2006-07-24 03:21:28
++++ b/src/ios/text_system.rs	2026-12-24 01:22:21
+@@ -33,7 +33,7 @@
+     source::SystemSource,
+     sources::mem::MemSource,
+ };
+-use gpui::{
++use gpui::{ShapedGlyphs, 
+     point, px, size, Bounds, DevicePixels, Font, FontFallbacks, FontFeatures, FontId, FontMetrics,
+     FontRun, FontStyle, FontWeight, GlyphId, LineLayout, Pixels, PlatformTextSystem,
+     RenderGlyphParams, Result, ShapedGlyph, ShapedRun, SharedString, Size, TextRenderingMode,
+@@ -482,7 +482,7 @@
+         // Retrieve the glyphs from the shaped line, converting UTF16 offsets to UTF8 offsets.
+         let line = CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+         let glyph_runs = line.glyph_runs();
+-        let mut runs = <Vec<ShapedRun>>::with_capacity(glyph_runs.len() as usize);
++        let mut runs: Vec<(FontId, Vec<ShapedGlyph>)> = Vec::with_capacity(glyph_runs.len() as usize);
+         let mut ix_converter = StringIndexConverter::new(text);
+         for run in glyph_runs.into_iter() {
+             let attributes = run.attributes().unwrap();
+@@ -495,13 +495,10 @@
+             let font_id = self.id_for_native_font(font);
+ 
+             let glyphs = match runs.last_mut() {
+-                Some(run) if run.font_id == font_id => &mut run.glyphs,
++                Some((id, glyphs)) if *id == font_id => glyphs,
+                 _ => {
+-                    runs.push(ShapedRun {
+-                        font_id,
+-                        glyphs: Vec::with_capacity(run.glyph_count().try_into().unwrap_or(0)),
+-                    });
+-                    &mut runs.last_mut().unwrap().glyphs
++                    runs.push((font_id, Vec::with_capacity(run.glyph_count().try_into().unwrap_or(0))));
++                    &mut runs.last_mut().unwrap().1
+                 }
+             };
+             for ((&glyph_id, position), &glyph_utf16_ix) in run
+@@ -525,6 +522,7 @@
+             }
+         }
+         let typographic_bounds = line.get_typographic_bounds();
++        let runs = runs.into_iter().map(|(font_id, glyphs)| ShapedRun { font_id, glyphs: ShapedGlyphs::from_vec(glyphs) }).collect();
+         LineLayout {
+             runs,
+             font_size,
+diff -ruN a/src/ios/window.rs b/src/ios/window.rs
+--- a/src/ios/window.rs	2006-07-24 03:21:28
++++ b/src/ios/window.rs	2026-12-24 01:22:21
+@@ -22,6 +22,7 @@
+     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams, WindowVisibility,
+ };
+ use gpui_wgpu::{GpuContext, WgpuContext, WgpuRenderer, WgpuSurfaceConfig};
++use gpui_wgpu::wgpu;
+ use objc2::encode::{Encode, Encoding, RefEncode};
+ use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+ use objc2::{class, msg_send, sel};
+@@ -707,7 +708,7 @@
+ 
+             let surface_result = metal_instance.create_surface_unsafe(target);
+             match surface_result {
+-                Ok(surface) => match WgpuContext::new(metal_instance, &surface, None) {
++                Ok(surface) => match WgpuContext::new(metal_instance, &surface, &config, None) {
+                     Ok(context) => {
+                         // Pre-populate gpu_context so WgpuRenderer::new()
+                         // reuses our Metal-backed context (and its instance)
+@@ -1501,9 +1502,13 @@
+ 
+     fn gpu_specs(&self) -> Option<GpuSpecs> {
+         let guard = self.renderer.lock();
+-        guard.as_ref().map(|r| r.gpu_specs())
++        guard.as_ref().and_then(|r| r.gpu_specs())
+     }
+ 
++    fn on_display_changed(&self, _callback: Box<dyn FnMut()>) {
++        // One screen per window on iOS: its display doesn't change under it.
++    }
++
+     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
+         // iOS handles IME positioning automatically
+     }
+@@ -1537,14 +1542,14 @@
+ impl PlatformAtlas for FallbackAtlas {
+     fn get_or_insert_with<'a>(
+         &self,
+-        key: &AtlasKey,
++        key: AtlasKey,
+         build: &mut dyn FnMut() -> anyhow::Result<
+             Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
+         >,
+     ) -> anyhow::Result<Option<AtlasTile>> {
+         let mut state = self.state.lock();
+ 
+-        if let Some(tile) = state.tiles.get(key) {
++        if let Some(tile) = state.tiles.get(&key) {
+             return Ok(Some(tile.clone()));
+         }
+ 
+@@ -1566,11 +1571,19 @@
+                 },
+             };
+ 
+-            state.tiles.insert(key.clone(), tile.clone());
++            state.tiles.insert(key, tile.clone());
+             Ok(Some(tile))
+         } else {
+             Ok(None)
+         }
++    }
++
++    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
++        self.state.lock().tiles.retain(|k, _| !predicate(k));
++    }
++
++    fn texture_bytes(&self, _texture_id: AtlasTextureId) -> usize {
++        0 // tiles only: the fallback atlas holds no pixels
+     }
+ 
+     fn remove(&self, key: &AtlasKey) {

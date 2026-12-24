@@ -61,13 +61,14 @@ impl Kojiro {
         }
     }
 
-    /// macOS interactive screenshot (`screencapture -i`), attached when the user finishes.
+    /// Interactive screenshot, attached when the user finishes: `screencapture -i` on macOS, the
+    /// XDG screenshot portal on Linux (GNOME, KDE and COSMIC all implement it).
     pub(super) fn screenshot(&mut self, cx: &mut Context<Self>) {
         let path = crate::store::dir().join("files").join(format!("{}-screenshot.png", uuid::Uuid::new_v4()));
         let p2 = path.clone();
-        let job = RT.spawn(async move { tokio::process::Command::new("screencapture").args(["-i", "-x"]).arg(&p2).status().await });
+        let job = RT.spawn(async move { capture(&p2).await });
         cx.spawn(async move |this, cx| {
-            if matches!(job.await, Ok(Ok(s)) if s.success()) && path.exists() {
+            if matches!(job.await, Ok(Ok(true))) && path.exists() {
                 this.update(cx, |v, cx| {
                     v.files.push(Attachment { name: "screenshot.png".into(), mime: "image/png".into(), path });
                     cx.notify();
@@ -77,4 +78,23 @@ impl Kojiro {
         })
         .detach();
     }
+}
+
+#[cfg(target_os = "macos")]
+async fn capture(to: &std::path::Path) -> anyhow::Result<bool> {
+    Ok(tokio::process::Command::new("screencapture").args(["-i", "-x"]).arg(to).status().await?.success())
+}
+
+#[cfg(target_os = "linux")]
+async fn capture(to: &std::path::Path) -> anyhow::Result<bool> {
+    use ashpd::desktop::screenshot::Screenshot;
+    let shot = Screenshot::request().interactive(true).modal(true).send().await?.response()?;
+    let from = shot.uri().to_file_path().map_err(|_| anyhow::anyhow!("the portal returned a non-file URI"))?;
+    std::fs::copy(from, to)?;
+    Ok(true)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+async fn capture(_: &std::path::Path) -> anyhow::Result<bool> {
+    anyhow::bail!("screenshots aren't supported on this platform")
 }

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The kojiro kernel at login. Optional: the app, the `kojiro` CLI and its TUI start it when it isn't running.
+  Install (once):
+    cp kojiro_kernel.plist ~/Library/LaunchAgents/dev.nv0skar.kojiro-kernel.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.nv0skar.kojiro-kernel.plist
+  Remove:
+    launchctl bootout gui/$(id -u)/dev.nv0skar.kojiro-kernel
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.nv0skar.kojiro-kernel</string>
+
+    <!-- launchd expands neither `~` nor `$HOME`: the shell does, so the plist holds no user's
+         path. The kernel finds its data folder itself. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>mkdir -p "$HOME/.local/share/kojiro" &amp;&amp; exec /Applications/Kojiro.app/Contents/MacOS/kojiro kernel &gt;&gt; "$HOME/.local/share/kojiro/kernel.log" 2&gt;&amp;1</string>
+    </array>
+
+    <!-- Start at login, and restart only after a failure (`kojiro kernel stop`, or a kernel that
+         found another one running, exits cleanly and stays stopped). -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

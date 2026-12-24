@@ -14,7 +14,7 @@ use gpui_kit::{
 
 use super::{Kojiro, sf::sf};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
     Html,
     Svg,
@@ -42,7 +42,7 @@ pub struct Preview {
     shown: Rc<std::cell::Cell<bool>>,
 }
 
-fn page(kind: Kind, code: &str, bg: &str, fg: &str) -> String {
+pub(super) fn page(kind: Kind, code: &str, bg: &str, fg: &str) -> String {
     let body = match kind {
         Kind::Html => return code.to_string(),
         Kind::Svg => code.to_string(),
@@ -50,7 +50,7 @@ fn page(kind: Kind, code: &str, bg: &str, fg: &str) -> String {
             r#"<pre class="mermaid">{}</pre>
 <script type="module">
   import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
-  mermaid.initialize({{ startOnLoad: true, theme: 'dark', fontFamily: '-apple-system' }});
+  mermaid.initialize({{ startOnLoad: true, theme: 'dark', fontFamily: 'Helvetica Neue, Helvetica, Arial, sans-serif', htmlLabels: false, flowchart: {{ htmlLabels: false }} }});
 </script>"#,
             code.replace('&', "&amp;").replace('<', "&lt;")
         ),
@@ -64,7 +64,7 @@ svg{{max-width:100%;height:auto}}
     )
 }
 
-fn css(c: Hsla) -> String {
+pub(super) fn css(c: Hsla) -> String {
     let c = c.to_rgb();
     format!("rgb({},{},{})", (c.r * 255.) as u8, (c.g * 255.) as u8, (c.b * 255.) as u8)
 }

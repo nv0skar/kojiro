@@ -4,12 +4,22 @@ version = "0.1.0"
 edition = "2024"
 
 
+# The GUI. The CLI / TUI / kernel binary is `kojiro` (cli).
+[[bin]]
+name = "kojiro_gui"
+path = "src/main.rs"
+
 [workspace]
-members = ["xtask", "crates/*"]
-exclude = ["crates/kojiro-mobile"]
+members = ["xtask", "cli", "commons"]
+exclude = ["mobile"]
+
+[features]
+default = ["ipc"]
+# The kernel as its own process over iceoryx2 (desktop). Mobile builds without it: in-process.
+ipc = ["kojiro-commons/ipc"]
 
 [dependencies]
-kojiro-core = { path = "crates/kojiro-core" }
+kojiro-commons = { path = "commons", default-features = false }
 anyhow = "1.0.105"
 base64 = "0.23.1"
 dirs = "7.0.0"
@@ -22,6 +32,7 @@ serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["full"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 wry = "0.58"
+cpal = "0.18.2"
 
 # gpui is unusably slow unoptimised; keep our crate fast to rebuild but optimise every dependency.
 [profile.dev.package."*"]
@@ -34,6 +45,12 @@ codegen-units = 1
 # SF Symbols are rendered at runtime through AppKit (macOS only).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSData", "NSDictionary", "NSGeometry"] }
+block2 = "0.6"
+objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKSnapshotConfiguration", "objc2-app-kit"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSData", "NSDictionary", "NSGeometry", "NSBundle", "NSURL", "NSLocale", "NSError", "NSOperation", "NSRunLoop", "NSDate"] }
 objc2-app-kit = { version = "0.3", features = ["NSImage", "NSImageRep", "NSBitmapImageRep", "NSFontDescriptor", "NSGraphics", "objc2-core-foundation"] }
+objc2-speech = "0.3.2"
 
+# Interactive screenshots through the XDG portal (GNOME, KDE, COSMIC); same version gpui uses.
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13", default-features = false, features = ["tokio", "screenshot"] }

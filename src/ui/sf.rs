@@ -1,5 +1,6 @@
 //! SF Symbols as gpui icons, rendered at runtime through AppKit (never shipped in the bundle,
-//! which keeps within the SF Symbols licence for Apple-platform apps).
+//! which keeps within the SF Symbols licence for Apple-platform apps). Elsewhere (Linux: GNOME,
+//! KDE, COSMIC) each name maps to the Lucide glyph that gpui-kit ships, embedded in `ui/mod.rs`.
 //!
 //! `sf("doc.on.doc")` is an [`Icon`] whose path `sf/doc.on.doc.svg` is served by [`load`]:
 //! the symbol is drawn large as a template image and wrapped as an SVG alpha mask, so gpui tints
@@ -11,11 +12,62 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
+#[cfg(target_os = "macos")]
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use gpui_kit::component::Icon;
 
 pub fn sf(name: &str) -> Icon {
-    Icon::empty().path(format!("sf/{name}.svg"))
+    if cfg!(target_os = "macos") {
+        Icon::empty().path(format!("sf/{name}.svg"))
+    } else {
+        Icon::empty().path(format!("icons/{}.svg", lucide(name)))
+    }
+}
+
+/// The Lucide stand-in for an SF Symbol (keep in step with `SfStandIns` in `ui/mod.rs`).
+fn lucide(name: &str) -> &'static str {
+    match name {
+        "xmark" => "x",
+        "plus" => "plus",
+        "folder" => "folder",
+        "folder.badge.plus" => "folder-plus",
+        "doc.on.doc" => "copy",
+        "magnifyingglass" => "search",
+        "tray.and.arrow.down" => "inbox",
+        "chevron.right" => "chevron-right",
+        "chevron.left" => "chevron-left",
+        "chevron.down" => "chevron-down",
+        "arrow.triangle.branch" => "git-branch",
+        "photo" => "image",
+        "gearshape" => "settings",
+        "sidebar.left" => "panel-left",
+        "sidebar.right" => "panel-right",
+        "paperclip" => "paperclip",
+        "bubble.left" => "message-square",
+        "arrowshape.turn.up.left" => "reply",
+        "pin" | "pin.fill" => "pin",
+        "ellipsis" => "ellipsis",
+        "arrow.up" => "arrow-up",
+        "arrow.clockwise" => "rotate-cw",
+        "trash" => "trash",
+        "square.and.pencil" => "square-pen",
+        "return" => "corner-down-left",
+        "plus.square.on.square" => "copy-plus",
+        "play.rectangle" => "square-play",
+        "pencil" => "pencil",
+        "info.circle" => "info",
+        "exclamationmark.triangle" => "triangle-alert",
+        "checkmark" => "check",
+        "arrow.up.left.and.arrow.down.right" => "maximize-2",
+        "square.and.arrow.up" => "share",
+        "terminal" => "terminal",
+        "doc.text" => "file-text",
+        "globe" => "globe",
+        "person.2" => "users",
+        "brain" => "brain",
+        "arrow.right" => "arrow-right",
+        _ => "circle",
+    }
 }
 
 static CACHE: LazyLock<Mutex<HashMap<String, Option<Vec<u8>>>>> = LazyLock::new(Default::default);

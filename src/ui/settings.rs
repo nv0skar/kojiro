@@ -16,6 +16,7 @@ use gpui_kit::{
     *,
 };
 
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::prelude::FluentBuilder;
 
 use super::Kojiro;
@@ -28,11 +29,21 @@ struct ProviderForm {
     acp: bool,
     /// ACP over WebSocket: f[0] url, f[1] token.
     ws: bool,
-    /// ACP only: run under sandbox-exec (writes confined to the working dir).
+    /// ACP only: run sandboxed (writes confined to the working dir).
     sandbox: bool,
     name: Field,
     /// OpenAI: base, key, model, image model, temperature, max tokens, extra JSON. ACP: command in [0].
     f: [Field; 7],
+    /// Agents: the config options new sessions start with.
+    defaults: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// The distiller's engine as the settings pick it.
+#[derive(Clone, PartialEq)]
+enum DistillEngine {
+    None,
+    Agent(String),
+    Endpoint,
 }
 
 pub struct SettingsView {
@@ -40,7 +51,25 @@ pub struct SettingsView {
     /// Rendered inside the main window (phone/tablet) rather than in its own window.
     embedded: bool,
     tab: usize,
+    /// The body's scroll position, which its rubber band follows.
+    scroll: ScrollHandle,
     auto_sort: bool,
+    /// The distiller: on, its engine (None, an agent by name, or the endpoint below), the
+    /// endpoint's base / key / model, quiet minutes, chats per hour, the octobrain binary.
+    distill_on: bool,
+    distill_engine: DistillEngine,
+    distill: [Field; 6],
+    distill_docs: bool,
+    distill_forget: bool,
+    /// The memory store's kind (`octobrain`, `folder`, `command`, `none`); `distill[5]` holds its
+    /// binary, folder or command line.
+    distill_store: &'static str,
+    /// What the distiller has done, fetched when the section opens (and on Refresh).
+    distill_stats: Option<(std::time::Instant, kojiro_commons::db::DistillStats)>,
+    /// The kernel's state, for its section (fetched every few seconds while it shows), and the
+    /// last report of a compact run from here.
+    kernel_status: Option<(std::time::Instant, kojiro_commons::proto::Status)>,
+    compact_report: Option<String>,
     folders: Vec<String>,
     prompt: Entity<TextareaState>,
     providers: Vec<ProviderForm>,
@@ -63,6 +92,8 @@ pub struct SettingsView {
     skills_dir: Field,
     /// Turso Cloud replica: url, token.
     sync: [Field; 2],
+    /// Dictation endpoint: base URL, key, model; and the language.
+    dictation: [Field; 4],
     /// Last applied settings (JSON) and the candidate seen on the previous tick.
     applied: String,
     pending: String,
@@ -87,6 +118,12 @@ fn field(v: &str, ph: &'static str, window: &mut Window, cx: &mut App) -> Field 
 }
 
 fn provider_form(p: &Provider, window: &mut Window, cx: &mut App) -> ProviderForm {
+    let mut f = provider_fields(p, window, cx);
+    f.defaults = p.defaults.clone();
+    f
+}
+
+fn provider_fields(p: &Provider, window: &mut Window, cx: &mut App) -> ProviderForm {
     let name = field(&p.name, "Name", window, cx);
     match &p.backend {
         Backend::Openai { base, key, model, image_model, temperature, max_tokens, extra } => ProviderForm {
@@ -94,6 +131,7 @@ fn provider_form(p: &Provider, window: &mut Window, cx: &mut App) -> ProviderFor
             ws: false,
             sandbox: false,
             name,
+            defaults: Default::default(),
             f: [
                 field(base, "https://api.openai.com/v1", window, cx),
                 cx.new(|cx| { let mut s = InputState::new(window, cx).placeholder("sk-…").masked(true); s.set_value(key.clone(), window, cx); s }),
@@ -109,6 +147,7 @@ fn provider_form(p: &Provider, window: &mut Window, cx: &mut App) -> ProviderFor
             ws: true,
             sandbox: false,
             name,
+            defaults: Default::default(),
             f: std::array::from_fn(|i| match i {
                 0 => field(url, "wss://mac.local:7777", window, cx),
                 1 => cx.new(|cx| { let mut s = InputState::new(window, cx).placeholder("bridge token").masked(true); s.set_value(token.clone().unwrap_or_default(), window, cx); s }),
@@ -122,10 +161,11 @@ fn provider_form(p: &Provider, window: &mut Window, cx: &mut App) -> ProviderFor
                 ws: false,
                 sandbox: *sandbox,
                 name,
+                defaults: Default::default(),
                 // [0] command, [1] working directory
                 f: std::array::from_fn(|i| match i {
                     0 => field(command, "claude-agent-acp", window, cx),
-                    1 => field(&cwd, "blank: temp dir when sandboxed, else home", window, cx),
+                    1 => field(&cwd, "blank: a scratch folder of its own", window, cx),
                     _ => field("", "", window, cx),
                 }),
             }
@@ -180,9 +220,11 @@ And the Galois group?
 - **Timestamps:** messages are spread evenly between `created` and `updated`.
 - **Not carried:** branches and attachment files (`> Attachment:` lines stay as text). Use JSON for a lossless copy."#;
 
-const SECTIONS: [(&str, &str); 5] = [
+const SECTIONS: [(&str, &str); 7] = [
     ("General", "gearshape.2"),
     ("Providers", "arrow.up"),
+    ("Distiller", "brain"),
+    ("Kernel", "cpu"),
     ("MCP servers", "folder"),
     ("Appearance", "paintpalette"),
     ("Data", "folder.badge.plus"),
@@ -214,6 +256,7 @@ impl SettingsView {
             cx.observe(f, |_, _, cx| cx.notify()).detach(); // live swatches
         }
         let mut this = Self {
+            scroll: ScrollHandle::new(),
             fonts: [pick(&s.fonts.ui, window, cx), pick(&s.fonts.prose, window, cx), pick(&s.fonts.mono, window, cx)],
             palette,
             size: cx.new(|_| SliderState::new().min(12.).max(22.).step(1.).default_value(s.fonts.size)),
@@ -222,6 +265,42 @@ impl SettingsView {
             new_folder: field("", "New folder", window, cx),
             folders: s.folders.clone(),
             auto_sort: s.auto_sort,
+            distill_on: s.distill.enabled,
+            distill_engine: match &s.distill.engine {
+                Some(crate::store::Engine::Acp { provider }) => DistillEngine::Agent(provider.clone()),
+                Some(crate::store::Engine::Openai { .. }) => DistillEngine::Endpoint,
+                None => DistillEngine::None,
+            },
+            distill: {
+                let (base, key, model) = match &s.distill.engine {
+                    Some(crate::store::Engine::Openai { base, key, model }) => (base.clone(), key.clone(), model.clone()),
+                    _ => Default::default(),
+                };
+                [
+                    field(&base, "http://127.0.0.1:1234/v1", window, cx),
+                    cx.new(|cx| { let mut i = InputState::new(window, cx).placeholder("API key, if it needs one").masked(true); i.set_value(key, window, cx); i }),
+                    field(&model, "a small, cheap model", window, cx),
+                    field(&s.distill.quiet_minutes.to_string(), "30", window, cx),
+                    field(&s.distill.per_hour.to_string(), "12", window, cx),
+                    field(&match s.distill.store() {
+                        kojiro_commons::memory::Store::Octobrain { bin } => bin,
+                        kojiro_commons::memory::Store::Folder { path } => path.display().to_string(),
+                        kojiro_commons::memory::Store::Command { command } => command,
+                        kojiro_commons::memory::Store::None => String::new(),
+                    }, "octobrain", window, cx),
+                ]
+            },
+            distill_docs: s.distill.documents,
+            distill_forget: s.distill.forget_on_delete,
+            distill_store: match s.distill.store() {
+                kojiro_commons::memory::Store::Octobrain { .. } => "octobrain",
+                kojiro_commons::memory::Store::Folder { .. } => "folder",
+                kojiro_commons::memory::Store::Command { .. } => "command",
+                kojiro_commons::memory::Store::None => "none",
+            },
+            distill_stats: None,
+            kernel_status: None,
+            compact_report: None,
             line_height: cx.new(|_| SliderState::new().min(1.1).max(2.0).step(0.05).default_value(s.fonts.line_height)),
             weight: cx.new(|_| SliderState::new().min(300.).max(600.).step(50.).default_value(s.fonts.weight)),
             mono_size: cx.new(|_| SliderState::new().min(10.).max(18.).step(0.5).default_value(s.fonts.mono_size)),
@@ -232,6 +311,18 @@ impl SettingsView {
             prompt_file: field(&s.system_prompt_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default(), "none", window, cx),
             prompts_dir: field(&s.prompts_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(), "none", window, cx),
             skills_dir: field(&s.skills_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(), "none", window, cx),
+            dictation: {
+                let (base, key, model) = match &s.dictation.engine {
+                    Some(crate::store::Engine::Openai { base, key, model }) => (base.clone(), key.clone(), model.clone()),
+                    _ => Default::default(),
+                };
+                [
+                    field(&base, "blank: on this Mac (Apple speech recognition)", window, cx),
+                    cx.new(|cx| { let mut i = InputState::new(window, cx).placeholder("API key, if it needs one").masked(true); i.set_value(key, window, cx); i }),
+                    field(&model, "whisper-large-v3-turbo", window, cx),
+                    field(s.dictation.language.as_deref().unwrap_or(""), "system language (es, en…)", window, cx),
+                ]
+            },
             sync: {
                 let r = s.sync.clone().unwrap_or_default();
                 [
@@ -290,12 +381,40 @@ impl SettingsView {
         s.folders = self.folders.clone();
         let url = v(&self.sync[0]);
         s.sync = (!url.is_empty()).then(|| crate::store::Remote { url, token: v(&self.sync[1]) });
+        s.distill = crate::store::Distill {
+            enabled: self.distill_on,
+            engine: match &self.distill_engine {
+                DistillEngine::None => None,
+                DistillEngine::Agent(p) => Some(crate::store::Engine::Acp { provider: p.clone() }),
+                DistillEngine::Endpoint => Some(crate::store::Engine::Openai { base: v(&self.distill[0]), key: v(&self.distill[1]), model: v(&self.distill[2]) }),
+            },
+            quiet_minutes: v(&self.distill[3]).parse().unwrap_or(s.distill.quiet_minutes),
+            per_hour: v(&self.distill[4]).parse().unwrap_or(s.distill.per_hour),
+            documents: self.distill_docs,
+            memory: Some({
+                let x = v(&self.distill[5]);
+                match self.distill_store {
+                    "folder" => kojiro_commons::memory::Store::Folder { path: if x.is_empty() { crate::store::dir().join("memories") } else { x.into() } },
+                    "command" if !x.is_empty() => kojiro_commons::memory::Store::Command { command: x },
+                    "none" | "command" => kojiro_commons::memory::Store::None,
+                    _ => kojiro_commons::memory::Store::Octobrain { bin: if x.is_empty() { "octobrain".into() } else { x } },
+                }
+            }),
+            octobrain: s.distill.octobrain.clone(),
+            forget_on_delete: self.distill_forget,
+        };
+        let base = v(&self.dictation[0]);
+        s.dictation = crate::store::Dictation {
+            engine: (!base.is_empty()).then(|| crate::store::Engine::Openai { base, key: v(&self.dictation[1]), model: Some(v(&self.dictation[2])).filter(|m| !m.is_empty()).unwrap_or_else(|| "whisper-1".into()) }),
+            language: Some(v(&self.dictation[3])).filter(|l| !l.is_empty()),
+        };
         let path = |f: &Field| Some(v(f)).filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
         (s.system_prompt_file, s.prompts_dir, s.skills_dir) = (path(&self.prompt_file), path(&self.prompts_dir), path(&self.skills_dir));
         s.providers = self
             .providers
             .iter()
             .map(|p| Provider {
+                defaults: if p.acp { p.defaults.clone() } else { Default::default() },
                 name: v(&p.name),
                 backend: if p.ws {
                     Backend::AcpWs { url: v(&p.f[0]), token: Some(v(&p.f[1])).filter(|t| !t.is_empty()) }
@@ -347,9 +466,22 @@ impl SettingsView {
             )
     }
 
-    /// Label + hint on the left, control in a fixed column on the right.
+    /// Label + hint on the left, control in a fixed column on the right; stacked (control under
+    /// the label, full width) on a phone.
     fn row(label: impl Into<SharedString>, hint: impl Into<SharedString>, control: impl IntoElement, cx: &App) -> AnyElement {
         let hint: SharedString = hint.into();
+        if STACKED.load(std::sync::atomic::Ordering::Relaxed) {
+            return v_flex()
+                .px_4()
+                .py_2p5()
+                .gap_2()
+                .child(
+                    v_flex().gap_0p5().child(div().text_sm().child(label.into()))
+                        .when(!hint.is_empty(), |d| d.child(div().text_xs().text_color(cx.theme().colors.muted_foreground).child(hint))),
+                )
+                .child(h_flex().w_full().justify_end().child(control))
+                .into_any_element();
+        }
         h_flex()
             .px_4()
             .py_2p5()
@@ -375,9 +507,9 @@ impl SettingsView {
     }
 
     /// Path input with a "Choose…" picker.
-    fn path_row(&self, id: &'static str, label: &'static str, hint: String, field: &Field, dirs: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn path_row(&self, id: impl Into<ElementId>, label: &'static str, hint: String, field: &Field, dirs: bool, cx: &mut Context<Self>) -> AnyElement {
         let f = field.clone();
-        let pick = Button::new(id).small().label("Choose…").on_click(cx.listener(move |_, _, window, cx| {
+                    let pick = Button::new(id).small().label("Choose…").on_click(cx.listener(move |_, _, window, cx| {
             let rx = cx.prompt_for_paths(PathPromptOptions { files: !dirs, directories: dirs, multiple: false, prompt: None });
             let f = f.clone();
             cx.spawn_in(window, async move |this, cx| {
@@ -432,6 +564,188 @@ impl SettingsView {
                     Switch::new("enter").checked(self.layout.send_on_enter).on_change(cx.listener(|v, b: &bool, _, cx| { v.layout.send_on_enter = *b; cx.notify() })), cx),
             ], cx))
             .child(Self::card(Some("Folders"), folders.into_iter().chain([add_folder]).collect(), cx))
+            .child(Self::card(Some("Dictation"), vec![
+                Self::row("Transcription endpoint", "OpenAI-compatible /audio/transcriptions: whisper.cpp's server, mlx-audio, Speaches, OpenAI. Blank: recognized on this Mac.",
+                    div().w_full().child(Input::new(&self.dictation[0]).small()), cx),
+                Self::row("API key", "", div().w_full().child(Input::new(&self.dictation[1]).small()), cx),
+                Self::row("Model", "", div().w_full().child(Input::new(&self.dictation[2]).small()), cx),
+                Self::row("Language", "Two letters; blank uses the system's (or the model guesses).", div().w_full().child(Input::new(&self.dictation[3]).small()), cx),
+            ], cx))
+    }
+
+    /// The distiller: what turns quiet chats into Octobrain memories, and what it has done.
+    fn distiller(&mut self, cx: &mut Context<Self>) -> Div {
+        let t = cx.theme().clone();
+        if self.distill_stats.as_ref().is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_secs(30))
+            && let Some(kojiro_commons::proto::Resp::DistillStats(st)) = super::ask(kojiro_commons::proto::Req::DistillStats) {
+                self.distill_stats = Some((std::time::Instant::now(), st));
+            }
+        let agents: Vec<String> = Settings::load().providers.iter().filter(|p| p.backend.is_acp()).map(|p| p.name.clone()).collect();
+        let choice = |id: String, label: String, on: bool, pick: DistillEngine| {
+            Button::new(SharedString::from(id)).small().label(label).when(on, |b| b.primary()).on_click(cx.listener(move |v, _, _, cx| { v.distill_engine = pick.clone(); cx.notify() }))
+        };
+        let mut engines = vec![choice("de-none".into(), "None".into(), self.distill_engine == DistillEngine::None, DistillEngine::None)];
+        for a in &agents {
+            engines.push(choice(format!("de-{a}"), a.clone(), self.distill_engine == DistillEngine::Agent(a.clone()), DistillEngine::Agent(a.clone())));
+        }
+        engines.push(choice("de-endpoint".into(), "Endpoint".into(), self.distill_engine == DistillEngine::Endpoint, DistillEngine::Endpoint));
+        let mut rows = vec![
+            Self::row("Distill quiet chats", "A chat that went quiet becomes Octobrain memories (facts, decisions, preferences) and notes (reusable knowledge).",
+                Switch::new("distill-on").checked(self.distill_on).on_change(cx.listener(|v, b: &bool, _, cx| { v.distill_on = *b; cx.notify() })), cx),
+            Self::row("Engine", "A cheap model is enough: an agent you added, or any OpenAI-compatible endpoint.", h_flex().gap_1().flex_wrap().justify_end().children(engines), cx),
+        ];
+        if self.distill_engine == DistillEngine::Endpoint {
+            rows.push(Self::row("Endpoint", "", div().w_full().child(Input::new(&self.distill[0]).small()), cx));
+            rows.push(Self::row("API key", "", div().w_full().child(Input::new(&self.distill[1]).small()), cx));
+            rows.push(Self::row("Model", "", div().w_full().child(Input::new(&self.distill[2]).small()), cx));
+        }
+        let pacing = vec![
+            Self::row("Quiet for", "Minutes without a new message before a chat is distilled.", div().w(px(90.)).child(Input::new(&self.distill[3]).small()), cx),
+            Self::row("Chats per hour", "At most this many: older chats are worked through slowly.", div().w(px(90.)).child(Input::new(&self.distill[4]).small()), cx),
+            Self::row("Notes from documents", "Fully read files of the knowledge folders become notes too (a call per few pages).",
+                Switch::new("distill-docs").checked(self.distill_docs).on_change(cx.listener(|v, b: &bool, _, cx| { v.distill_docs = *b; cx.notify() })), cx),
+            Self::row("Forget with the chat", "Deleting a chat forgets the memories only it held; memories another chat merged into stay.",
+                Switch::new("distill-forget").checked(self.distill_forget).on_change(cx.listener(|v, b: &bool, _, cx| { v.distill_forget = *b; cx.notify() })), cx),
+            {
+                // Where memories go: kojiro keeps them all; the store receives adds, updates and forgets.
+                const KINDS: [(&str, &str, &str); 4] = [
+                    ("octobrain", "Octobrain", "The octobrain binary"),
+                    ("folder", "Markdown folder", "A folder: one .md per memory, with front matter"),
+                    ("command", "Command", "A program: one JSON request on stdin, a JSON reply on stdout (see commons/src/memory.rs)"),
+                    ("none", "kojiro only", "Memories stay in kojiro"),
+                ];
+                let (_, label, hint) = KINDS.iter().find(|k| k.0 == self.distill_store).copied().unwrap_or(KINDS[0]);
+                let me = cx.entity();
+                let pick = Button::new("mem-store").small().label(label).dropdown_menu(move |mut m, _, _| {
+                    for (k, l, _) in KINDS {
+                        let me = me.clone();
+                        m = m.item(gpui_kit::component::menu::PopupMenuItem::new(l).on_click(move |_, _, cx| me.update(cx, |v, cx| { v.distill_store = k; cx.notify() })));
+                    }
+                    m
+                });
+                Self::row("Memory store", hint, h_flex().w_full().gap_2().child(pick).when(self.distill_store != "none", |d| d.child(div().flex_1().child(Input::new(&self.distill[5]).small()))), cx)
+            },
+        ];
+        let stats = match self.distill_stats.as_ref().map(|(_, s)| s.clone()) {
+            None => vec![Self::row("Activity", "The kernel didn't answer.", div(), cx)],
+            Some(st) => {
+                let count = |op: &str| st.ops.iter().find(|(o, ..)| o == op).map_or((0, 0), |(_, all, week)| (*all, *week));
+                let (add, upd, fgt, skip, err) = (count("add"), count("update"), count("forget"), count("skip"), count("error"));
+                let max = st.daily.iter().copied().max().unwrap_or(0).max(1);
+                let spark: String = st.daily.iter().map(|n| ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][(n * 7 / max).min(7)]).collect();
+                let ago = |t: u64| super::ago(t).to_string();
+                let mut rows = vec![
+                    Self::row("Kept", format!("{} memories · {} notes · from {} chats", st.memories, st.notes, st.chats), div(), cx),
+                    Self::row("Last 7 days", format!("{} added · {} updated · {} forgotten · {} skipped · {} errors", add.1, upd.1, fgt.1, skip.1, err.1), div(), cx),
+                    Self::row("All time", format!("{} added · {} updated · {} forgotten · {} skipped", add.0, upd.0, fgt.0, skip.0), div(), cx),
+                    Self::row("Added per day", "The last two weeks.", div().font_family(t.mono_font_family.clone()).text_color(t.colors.primary).child(spark), cx),
+                    Self::row("Last run", st.last.map_or("never".to_string(), ago), div(), cx),
+                ];
+                if let Some((at, e)) = &st.last_error {
+                    rows.push(Self::row("Last error", format!("{} · {e}", ago(*at)), div(), cx));
+                }
+                if !st.recent.is_empty() {
+                    let lines = st.recent.iter().take(8).map(|(at, op, title)| {
+                        h_flex().gap_2().text_xs()
+                            .child(div().w(px(56.)).flex_none().text_color(t.colors.muted_foreground).child(ago(*at)))
+                            .child(div().w(px(56.)).flex_none().text_color(if op == "error" { t.colors.danger } else { t.colors.primary }).child(op.clone()))
+                            .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                    });
+                    rows.push(Self::block("Latest", "", v_flex().gap_1().children(lines), cx));
+                }
+                rows.push(Self::row("", "", Button::new("distill-refresh").small().ghost().label("Refresh").on_click(cx.listener(|v, _, _, cx| { v.distill_stats = None; cx.notify() })), cx));
+                rows
+            }
+        };
+        v_flex()
+            .gap_6()
+            .child(Self::card(Some("Distiller"), rows, cx))
+            .child(Self::card(Some("Pacing and memory"), pacing, cx))
+            .child(Self::card(Some("Activity"), stats, cx))
+    }
+
+    /// What the kernel does in the background, each job with its state.
+    fn kernel(&mut self, cx: &mut Context<Self>) -> Div {
+        use kojiro_commons::proto::{Req, Resp};
+        let t = cx.theme().clone();
+        if self.kernel_status.as_ref().is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_secs(5)) {
+            if let Some(Resp::Status(st)) = super::ask(Req::Status) {
+                self.kernel_status = Some((std::time::Instant::now(), st));
+            }
+            // Repaint while the section shows, so the counts move.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+                this.update(cx, |_, cx| cx.notify()).ok();
+            })
+            .detach();
+        }
+        let Some((_, st)) = self.kernel_status.clone() else {
+            return v_flex().child(Self::card(Some("Kernel"), vec![Self::row("Not running", "The app starts it when it needs it.", div(), cx)], cx));
+        };
+        let mb = |b: u64| format!("{:.1} MB", b as f64 / 1e6);
+        let up = kojiro_commons::store::now().saturating_sub(st.started);
+        let act = |id: &'static str, label: &'static str, req: fn() -> Req| Button::new(id).small().label(label).on_click(move |_, _, _| super::tell(req()));
+        let note = |s: &str| div().text_xs().text_color(t.colors.muted_foreground).child(s.to_string());
+        v_flex()
+            .gap_6()
+            .child(div().text_sm().text_color(t.colors.muted_foreground).child(
+                "One background process owns the database. The app, the TUI, the CLI, and Claude Code's hooks all talk to it, and it keeps working when they close.",
+            ))
+            .child(Self::card(Some("Process"), vec![
+                Self::row("Running", format!("pid {} · for {}h {:02}m", st.pid, up / 3600, up / 60 % 60), div(), cx),
+                Self::row("Storage", format!("database {} · attachments {} · read pages {}", mb(st.db_bytes), mb(st.files_bytes), mb(st.docs_bytes)), div(), cx),
+                Self::row("Chats", format!("{}{}", st.chats, if st.live.is_empty() { String::new() } else { format!(" · {} generating now", st.live.len()) }), div(), cx),
+            ], cx))
+            .child(Self::card(Some("Conversations from your harnesses"), vec![
+                Self::block("Watched", "Claude Code and octomind sessions are imported as they're written; a resumed session merges into its chat.", v_flex().gap_0p5().children(st.watched.iter().map(|w| note(w))), cx),
+                Self::row("Not imported yet", format!("{} sessions (Review them in the sidebar's Found banner)", st.found), act("k-rescan", "Rescan now", || Req::Scan), cx),
+            ], cx))
+            .child(Self::card(Some("Semantic search"), vec![
+                Self::row(
+                    "Embeddings",
+                    if st.embed_on { format!("{} messages embedded · {} waiting (worked through in small batches)", st.embedded.0, st.embedded.1) } else { "Off (settings.json › embed)".into() },
+                    div(),
+                    cx,
+                ),
+            ], cx))
+            .child(Self::card(Some("Knowledge folders"), vec![
+                Self::row(
+                    "Reading",
+                    format!("{} folders · {} pages read · {} waiting. Only files you ask for are read: text layer, or a vision model for scans and formulas, then embedded.", st.roots, st.reading.0, st.reading.1),
+                    div(),
+                    cx,
+                ),
+            ], cx))
+            .child(Self::card(Some("Distiller"), vec![Self::row("State", st.distill.clone(), div(), cx)], cx))
+            .child(Self::card(Some("Maintenance"), vec![
+                Self::row(
+                    "Daily",
+                    "Drops what deleted chats and documents left behind (vectors, pages, distilled knowledge, unused attachments), trims the distiller's log, and folds the WAL back.",
+                    Button::new("k-compact").small().label("Compact now").on_click(cx.listener(|v, _, _, cx| {
+                        v.compact_report = match super::ask(Req::Compact) {
+                            Some(Resp::Text(r)) => Some(r),
+                            Some(Resp::Err(e)) => Some(format!("failed: {e}")),
+                            _ => None,
+                        };
+                        v.kernel_status = None;
+                        cx.notify();
+                    })),
+                    cx,
+                ),
+                Self::row(
+                    "Last run",
+                    match (&self.compact_report, &st.maintained) {
+                        (Some(r), _) => format!("just now · {r}"),
+                        (None, Some((at, r))) => format!("{} · {r}", super::ago(*at)),
+                        (None, None) => "not yet (an hour after the kernel starts, then daily)".into(),
+                    },
+                    div(),
+                    cx,
+                ),
+            ], cx))
+            .child(Self::card(Some("Sync"), vec![
+                Self::row("Turso Cloud", if st.synced { "Pushes on save, pulls every minute." } else { "Local only (Settings › Data to set it up)." }, act("k-sync", "Sync now", || Req::Sync), cx),
+            ], cx))
     }
 
     fn providers(&self, cx: &mut Context<Self>) -> Div {
@@ -440,7 +754,7 @@ impl SettingsView {
         let (state, active_cmd) = (app.acp_state.clone(), app.acp.as_ref().map(|a| a.command.clone()));
         let cards: Vec<AnyElement> = self.providers.iter().enumerate().map(|(i, p)| {
             let labels: &[(&'static str, &'static str)] = if p.ws {
-                &[("Agent URL", "ws:// or wss:// — e.g. a `kj bridge` running on your Mac"), ("Token", "Bearer token configured on the bridge")]
+                &[("Agent URL", "ws:// or wss:// — e.g. a `kojiro bridge` running on your Mac"), ("Token", "Bearer token configured on the bridge")]
             } else if p.acp {
                 &[("Agent command", "Spawned over stdio, e.g. octomind acp")]
             } else {
@@ -455,8 +769,8 @@ impl SettingsView {
             let mut rows = vec![head];
             rows.extend(labels.iter().zip(&p.f).map(|((l, h), f)| Self::row(*l, *h, div().w_full().child(Input::new(f).small()), cx)));
             if p.acp && !p.ws {
-                rows.push(self.path_row(if i == 0 { "pick-cwd-0" } else { "pick-cwd-n" }, "Working directory", "Where sessions start. Blank: a scratch dir under $TMPDIR when sandboxed, else your home.".into(), &p.f[1], true, cx));
-                rows.push(Self::row("Sandbox", "sandbox-exec: file writes only in the working dir, temp and the agent's own config. Reads and network allowed.",
+                rows.push(self.path_row(("pick-cwd", i), "Working directory", "Where sessions start. Blank: a scratch folder of its own under $TMPDIR.".into(), &p.f[1], true, cx));
+                rows.push(Self::row("Sandbox", "File writes only in the working dir, temp and the agent's own config; reads and network allowed. macOS sandbox-exec, Linux bubblewrap (bwrap).",
                     Switch::new(("sandbox", i)).checked(p.sandbox).on_change(cx.listener(move |v, b: &bool, _, cx| { v.providers[i].sandbox = *b; cx.notify() })), cx));
             }
             // Live view of the connected agent (what the protocol exposes).
@@ -472,6 +786,26 @@ impl SettingsView {
                     .on_click(move |_, _, cx| app.update(cx, |a, cx| { a.acp = None; a.ensure_acp(cx) })), cx));
                 let modes = if state.modes.is_empty() { "Not offered by this agent".into() } else { state.modes.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(" · ") };
                 rows.push(Self::row("Modes", "Switch from the prompt bar", div().text_xs().text_color(t.colors.muted_foreground).child(modes), cx));
+                // Defaults for the agent's choices (model, effort…): new sessions start with them.
+                for o in &state.config {
+                    let crate::acp::ConfigValue::Select { options, .. } = &o.value else { continue };
+                    let cur = p.defaults.get(&o.id).and_then(|v| v.as_str()).and_then(|id| options.iter().find(|c| c.id == id)).map_or("Agent's default".to_string(), |c| c.name.clone());
+                    let (opts, id, me) = (options.clone(), o.id.clone(), cx.entity());
+                    let pick = Button::new(SharedString::from(format!("def-{i}-{}", o.id))).small().label(cur).dropdown_menu(move |mut m, _, _| {
+                        for c in std::iter::once(None).chain(opts.iter().map(Some)) {
+                            let (me, id, val, label) = (me.clone(), id.clone(), c.map(|c| c.id.clone()), c.map_or("Agent's default".to_string(), |c| c.name.clone()));
+                            m = m.item(gpui_kit::component::menu::PopupMenuItem::new(label).on_click(move |_, _, cx| me.update(cx, |v, cx| {
+                                match &val {
+                                    Some(x) => drop(v.providers[i].defaults.insert(id.clone(), serde_json::Value::String(x.clone()))),
+                                    None => drop(v.providers[i].defaults.remove(&id)),
+                                }
+                                cx.notify();
+                            })));
+                        }
+                        m
+                    });
+                    rows.push(Self::row(SharedString::from(format!("Default {}", o.name.to_lowercase())), "New sessions start with it", pick, cx));
+                }
                 let cfg = if state.config.is_empty() { "Not offered by this agent".into() } else { state.config.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(" · ") };
                 rows.push(Self::row("Config options", "Change from the prompt bar", div().text_xs().text_color(t.colors.muted_foreground).child(cfg), cx));
                 rows.push(Self::block("Slash commands", "Type / in the prompt bar", h_flex().flex_wrap().gap_1().children(state.commands.iter().map(|c| {
@@ -483,6 +817,7 @@ impl SettingsView {
         let add = |acp: bool, ws: bool| {
             cx.listener(move |v: &mut Self, _, window, cx| {
                 let p = Provider {
+                    defaults: Default::default(),
                     name: if ws { "Remote agent" } else if acp { "Agent" } else { "OpenAI" }.into(),
                     backend: if ws {
                         Backend::AcpWs { url: "ws://127.0.0.1:7777".into(), token: None }
@@ -525,7 +860,7 @@ impl SettingsView {
         let app = self.app.clone();
         let act = |id: &'static str, label: &'static str, f: fn(&mut Kojiro, &mut Context<Kojiro>)| {
             let app = app.clone();
-            Button::new(id).small().label(label).on_click(move |_, _, cx| app.update(cx, |a, cx| f(a, cx)))
+            Button::new(id).small().label(label).on_click(move |_, _, cx| app.update(cx, f))
         };
         let d = dir();
         let open = Button::new("open-dir").small().label("Open").on_click({ let d = d.clone(); move |_, _, cx| cx.open_with_system(&d) });
@@ -612,14 +947,20 @@ impl SettingsView {
     }
 }
 
+/// Rows stack (phone width): set by [`SettingsView::render`] for the rows it builds.
+static STACKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme().clone();
+        STACKED.store(self.embedded && f32::from(window.viewport_size().width) < 600., std::sync::atomic::Ordering::Relaxed);
         let body = match self.tab {
             0 => self.general(cx),
             1 => self.providers(cx),
-            2 => self.mcp(cx),
-            3 => self.appearance(cx),
+            2 => self.distiller(cx),
+            3 => self.kernel(cx),
+            4 => self.mcp(cx),
+            5 => self.appearance(cx),
             _ => self.data(cx),
         };
         let nav = SECTIONS.iter().enumerate().map(|(i, (name, icon))| {
@@ -631,11 +972,11 @@ impl Render for SettingsView {
                 .on_click(cx.listener(move |v, _, _, cx| { v.tab = i; cx.notify() }))
         });
         let content = |pad: Pixels| {
-            div().id("settings-body").flex_1().min_h_0().overflow_y_scroll().child(
-                v_flex().w_full().max_w(px(760.)).mx_auto().px(pad).pt_6().pb_8().gap_5()
-                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(SECTIONS[self.tab.min(4)].0))
+            gpui_kit::base::ScrollBounce::new("settings-bounce", &self.scroll, div().id("settings-body").size_full().track_scroll(&self.scroll).overflow_y_scroll().child(
+                v_flex().w_full().min_w_0().max_w(px(760.)).mx_auto().px(pad).pt_6().pb_8().gap_5()
+                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(SECTIONS[self.tab.min(6)].0))
                     .child(body),
-            )
+            ))
         };
         if self.embedded {
             // Touch layout: header with Done, sections as a scrollable chip row, full-width content.
@@ -646,18 +987,22 @@ impl Render for SettingsView {
                     .child(sf(icon).with_size(px(15.))).child(*name)
                     .on_click(cx.listener(move |v, _, _, cx| { v.tab = i; cx.notify() }))
             });
+            // On a Mac (the phone layout tried on desktop) the traffic lights sit top-left.
+            let lights = if cfg!(target_os = "macos") { 78. } else { 12. };
             return v_flex()
                 .size_full()
+                .overflow_hidden()
                 .bg(t.colors.background)
                 .text_color(t.colors.foreground)
                 .text_sm()
                 .child(
-                    h_flex().h(px(48.)).px_2().items_center().gap_2().border_b_1().border_color(t.colors.border)
-                        .child(Button::new("done").ghost().label("Done").on_click(move |_, _, cx| app.update(cx, |a, cx| a.close_settings(cx))))
-                        .child(div().flex_1().text_center().font_weight(FontWeight::SEMIBOLD).child("Settings"))
-                        .child(div().w(px(56.))), // balances Done
+                    super::titlebar(h_flex().id("settings-top").h(px(52.)).pl(px(lights)).pr(px(12.)).items_center().gap_2())
+                        .child(div().flex_1().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child("Settings"))
+                        .child(super::liquid(div().id("done").h(px(36.)).px(px(16.)).rounded_full().flex().items_center().cursor_pointer().text_color(t.colors.primary).font_weight(FontWeight::SEMIBOLD).active(|s| s.opacity(0.6)), &t)
+                            .child("Done")
+                            .on_click(move |_, _, cx| app.update(cx, |a, cx| a.close_settings(cx)))),
                 )
-                .child(h_flex().id("chips").gap_2().px_3().py_2().overflow_x_scroll().children(chips))
+                .child(h_flex().id("chips").w_full().min_w_0().flex_none().gap_2().px_3().py_2().overflow_x_scroll().children(chips))
                 .child(content(px(16.)))
                 .into_any_element();
         }

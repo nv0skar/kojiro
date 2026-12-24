@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1d2026"/><stop offset="1" stop-color="#08090d"/>
+    </linearGradient>
+    <linearGradient id="steel" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#c9ced8"/><stop offset="1" stop-color="#ffffff"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.55">
+      <stop offset="0" stop-color="#8f86ff" stop-opacity="0.18"/><stop offset="1" stop-color="#8f86ff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#glow)"/>
+  <rect x="101" y="101" width="822" height="822" rx="184" fill="none" stroke="#ffffff" stroke-opacity="0.07" stroke-width="2"/>
+  <g transform="rotate(-38 512 512)">
+    <!-- the blade: one tapered, gently curved stroke to a point -->
+    <path d="M430,491.2 C600,488.6 760,467.8 880,431.4 L905,421.0 C780,493.8 600,532.8 430,532.8 Z" fill="url(#steel)"/>
+    <!-- the guard: a gap; the handle: a short accent stroke -->
+    <rect x="250" y="493.8" width="150" height="36.4" rx="18.2" fill="#8f86ff"/>
+  </g>
+</svg>

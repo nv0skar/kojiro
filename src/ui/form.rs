@@ -14,7 +14,6 @@ pub enum Form {
 /// Phone navigation stack: one screen at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
-    List,
     Chat,
     /// Conversation tree or artifact preview.
     Side,

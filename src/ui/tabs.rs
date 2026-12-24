@@ -9,7 +9,6 @@ use gpui_kit::{
 use uuid::Uuid;
 
 use super::{Kojiro, plain};
-use crate::store::Role;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
@@ -21,6 +20,11 @@ pub enum Tab {
 impl Kojiro {
     /// Make `tab` active (adding it if absent) and sync `cur` to it.
     pub(super) fn activate(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if let Tab::Chat(id) = tab {
+            self.load(id); // messages come from the kernel the first time
+        }
+        // Navigation history (SiYuan-style back/forward): remember where we came from.
+        let before = self.cur;
         let ix = match self.tabs.iter().position(|t| *t == tab) {
             Some(i) => i,
             // Opening a chat from a fresh draft reuses the draft tab, like a preview tab.
@@ -39,7 +43,29 @@ impl Kojiro {
             _ => None,
         };
         self.reply = None;
+        if let Some(prev) = before.filter(|p| Some(*p) != self.cur) && !self.nav_replay {
+            self.back.push(prev);
+            self.back.dedup();
+            self.fwd.clear();
+        }
         self.rebuild(cx);
+    }
+
+    /// ⌘[ / ⌘]: walk the chat history.
+    pub(super) fn go(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let (from, to) = if forward { (&mut self.fwd, &mut self.back) } else { (&mut self.back, &mut self.fwd) };
+        // Skip chats deleted since.
+        while let Some(id) = from.pop() {
+            if self.chats.iter().any(|c| c.id == id) {
+                if let Some(cur) = self.cur {
+                    to.push(cur);
+                }
+                self.nav_replay = true;
+                self.open(Some(id), cx);
+                self.nav_replay = false;
+                return;
+            }
+        }
     }
 
     pub(super) fn close_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -75,10 +101,10 @@ impl Kojiro {
         let tabs = self.tabs.iter().enumerate().map(|(i, tab)| {
             let active = i == self.tab;
             let (icon, title): (Icon, String) = match tab {
-                Tab::Draft => (sf("plus").into(), "New chat".into()),
-                Tab::Search => (sf("magnifyingglass").into(), "Search".into()),
+                Tab::Draft => (sf("plus"), "New chat".into()),
+                Tab::Search => (sf("magnifyingglass"), "Search".into()),
                 Tab::Chat(id) => (
-                    sf("bubble.left").into(),
+                    sf("bubble.left"),
                     self.chats.iter().find(|c| c.id == *id).map_or("Chat".into(), |c| c.title.clone()),
                 ),
             };
@@ -97,15 +123,20 @@ impl Kojiro {
                 .mb(px(5.))
                 .rounded_md()
                 .when(active, |d| d.bg(t.colors.muted))
-                .hover(|s| s.bg(t.colors.muted.opacity(0.6)))
                 .text_color(if active { t.colors.foreground } else { t.colors.muted_foreground })
-                .hover(|s| s.text_color(t.colors.foreground))
+                .hover(|s| s.bg(t.colors.muted.opacity(0.6)).text_color(t.colors.foreground))
                 .when(!matches!(tab, Tab::Chat(_)), |d| d.child(icon.with_size(px(14.))))
-                .child(div().truncate().child(title))
+                .child(div().flex_1().min_w_0().truncate().child(title))
                 .child(
+                    // Centred in a square box: as a bare block the icon sat on the text line's
+                    // bottom edge, off the title.
                     div()
                         .id(("tab-x", i))
-                        .p_0p5()
+                        .size(px(20.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .rounded_sm()
                         .invisible()
                         .group_hover("tab", |s| s.visible())
@@ -134,24 +165,38 @@ impl Kojiro {
     /// Full-text search over every chat, results grouped per chat with matching snippets.
     pub(super) fn search_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme().clone();
-        let q = self.search.read(cx).value().trim().to_lowercase();
-        let snippet = |text: &str| {
-            let flat = plain(text);
-            let lower = flat.to_lowercase();
-            let at = lower.find(&q).unwrap_or(0);
-            let start = flat.char_indices().map(|(i, _)| i).filter(|&i| i <= at.saturating_sub(40)).last().unwrap_or(0);
-            let s: String = flat[start..].chars().take(140).collect();
-            if start > 0 { format!("…{s}") } else { s }
-        };
+        let q = self.hits.0.clone();
+        // Hits grouped by chat, in the kernel's order: the title match first, then up to three
+        // message snippets.
+        let mut groups: Vec<(Uuid, Vec<&str>)> = vec![];
+        // Document pages, after the chats: (path, page, snippet).
+        let mut pages: Vec<(String, usize, &str)> = vec![];
+        for h in &self.hits.1 {
+            let kojiro_commons::proto::Source::Chat { chat, msg } = &h.source else {
+                if let kojiro_commons::proto::Source::Doc { path, page, .. } = &h.source {
+                    pages.push((path.clone(), *page, &h.snippet));
+                }
+                continue;
+            };
+            let i = match groups.iter().position(|(c, _)| c == chat) {
+                Some(i) => i,
+                None => {
+                    groups.push((*chat, vec![]));
+                    groups.len() - 1
+                }
+            };
+            if msg.is_some() && groups[i].1.len() < 3 {
+                groups[i].1.push(&h.snippet);
+            }
+        }
         let results: Vec<AnyElement> = if q.is_empty() {
             vec![div().text_sm().text_color(t.colors.muted_foreground).child("Search titles and messages across every chat.").into_any_element()]
         } else {
-            self.chats
-                .iter()
-                .filter_map(|c| {
-                    let hits: Vec<_> = c.msgs.iter().filter(|m| m.text.to_lowercase().contains(&q)).take(3).collect();
-                    (c.title.to_lowercase().contains(&q) || !hits.is_empty()).then(|| {
-                        let id = c.id;
+            groups
+                .into_iter()
+                .filter_map(|(id, snippets)| {
+                    let title = self.chats.iter().find(|c| c.id == id)?.title.clone();
+                    Some(
                         v_flex()
                             .id(SharedString::from(format!("res-{id}")))
                             .gap_1()
@@ -159,18 +204,34 @@ impl Kojiro {
                             .rounded_md()
                             .cursor_pointer()
                             .hover(|s| s.bg(t.colors.muted))
-                            .child(h_flex().gap_2().items_center().text_sm().child(Icon::from(sf("bubble.left")).with_size(px(15.)).text_color(t.colors.primary)).child(c.title.clone()))
-                            .children(hits.into_iter().map(|m| {
+                            .child(h_flex().gap_2().items_center().text_sm().child(sf("bubble.left").with_size(px(15.)).text_color(t.colors.primary)).child(title))
+                            .children(snippets.into_iter().map(|s| {
                                 h_flex().gap_2().pl_6().text_xs().text_color(t.colors.muted_foreground)
-                                    .child(if m.role == Role::User { "you" } else { "ai" })
-                                    .child(div().truncate().text_color(t.colors.foreground.opacity(0.8)).child(snippet(&m.text)))
+                                    .child(div().truncate().text_color(t.colors.foreground.opacity(0.8)).child(plain(s)))
                             }))
                             .on_click(cx.listener(move |v, _, _, cx| v.activate(Tab::Chat(id), cx)))
-                            .into_any_element()
-                    })
+                            .into_any_element(),
+                    )
                 })
                 .collect()
         };
+        let results: Vec<AnyElement> = results
+            .into_iter()
+            .chain(pages.into_iter().enumerate().map(|(i, (path, page, snippet))| {
+                let name = std::path::Path::new(&path).file_name().map_or(path.clone(), |n| n.to_string_lossy().into_owned());
+                v_flex()
+                    .id(SharedString::from(format!("doc-{i}")))
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.colors.muted))
+                    .child(h_flex().gap_2().items_center().text_sm().child(sf("doc.on.doc").with_size(px(15.)).text_color(t.colors.primary)).child(format!("{name} · p.{page}")))
+                    .child(div().pl_6().text_xs().truncate().text_color(t.colors.foreground.opacity(0.8)).child(plain(snippet)))
+                    .on_click(move |_, _, cx| cx.open_with_system(std::path::Path::new(&path)))
+                    .into_any_element()
+            }))
+            .collect();
         let n = results.len();
         v_flex()
             .size_full()
