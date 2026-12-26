@@ -60,6 +60,10 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 
+# What cargo-dist builds releases with.
+[profile.dist]
+inherits = "release"
+
 # SF Symbols are rendered at runtime through AppKit (macOS only).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -69,6 +73,7 @@ objc2-foundation = { version = "0.3", features = ["NSString", "NSData", "NSDicti
 objc2-app-kit = { version = "0.3", features = ["NSImage", "NSImageRep", "NSBitmapImageRep", "NSFontDescriptor", "NSGraphics", "objc2-core-foundation"] }
 objc2-speech = "0.3.2"
 
-# Interactive screenshots through the XDG portal (GNOME, KDE, COSMIC); same version gpui uses.
+# Interactive screenshots through the XDG portal (GNOME, KDE, COSMIC). Same version and runtime as
+# gpui's (async-io): ashpd refuses both async-io and tokio, and features unify.
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.13", default-features = false, features = ["tokio", "screenshot"] }
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "screenshot"] }
