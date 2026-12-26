@@ -44,12 +44,16 @@ jobs:
                       libvulkan-dev libssl-dev libdbus-1-dev libfuse2 \
                       libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
 
+            # `mobile` builds against the crate `mobile-deps` fetches, so it's fetched before the cache
+            # reads that workspace.
+            - name: Fetch the iOS app's dependencies
+              if: matrix.target == 'aarch64-apple-ios'
+              run: cargo xtask mobile-deps
+
             - uses: Swatinem/rust-cache@v2
               with:
                   key: ${{ matrix.target }}
-                  workspaces: |
-                      .
-                      mobile
+                  workspaces: ${{ matrix.target == 'aarch64-apple-ios' && 'mobile' || '.' }}
 
             - name: Bundle the app
               if: matrix.target != 'aarch64-apple-ios'
@@ -57,9 +61,7 @@ jobs:
 
             - name: Build the iOS app
               if: matrix.target == 'aarch64-apple-ios'
-              run: |
-                  cargo xtask mobile-deps
-                  cargo xtask ios
+              run: cargo xtask ios
 
             # One name scheme with dist's archives: kojiro-app-<target>.<format>, each with a .sha256.
             - name: Collect

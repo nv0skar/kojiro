@@ -203,6 +203,9 @@ fn bundle(root: &Path, args: &[String]) -> Result<()> {
     config.binaries_dir = Some(root.join("target/release"));
     config.category = Some(AppCategory::Productivity);
 
+    if cfg!(target_os = "linux") {
+        apprun()?;
+    }
     let outputs = package(&config)?;
     for o in &outputs {
         for p in &o.paths {
@@ -231,6 +234,26 @@ fn bundle(root: &Path, args: &[String]) -> Result<()> {
             println!("linked {} → {}", link.display(), target.display());
         }
     }
+    Ok(())
+}
+
+/// cargo-packager's AppImage `AppRun`, fetched into its tool cache ahead of it as packager would,
+/// but executable by everyone: packager saves it `0764`, and appimagetool refuses an AppDir whose
+/// `AppRun` others can't run. Packager uses the cached file as it is.
+fn apprun() -> Result<()> {
+    use std::{io::Read as _, os::unix::fs::PermissionsExt as _};
+    let cache = std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from).map_or_else(|| dirs_home().map(|h| h.join(".cache")), Ok)?;
+    let dir = cache.join(".cargo-packager/AppImage");
+    let arch = std::env::consts::ARCH;
+    let path = dir.join(format!("AppRun-{arch}"));
+    if !path.exists() {
+        std::fs::create_dir_all(&dir)?;
+        let url = format!("https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-{arch}");
+        let mut bytes = Vec::new();
+        ureq::get(&url).set("User-Agent", "kojiro-xtask").call()?.into_reader().read_to_end(&mut bytes)?;
+        std::fs::write(&path, bytes)?;
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
     Ok(())
 }
 
