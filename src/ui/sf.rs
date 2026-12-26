@@ -37,6 +37,7 @@ fn lucide(name: &str) -> &'static str {
         "chevron.right" => "chevron-right",
         "chevron.left" => "chevron-left",
         "chevron.down" => "chevron-down",
+        "text.cursor" => "text-cursor",
         "arrow.triangle.branch" => "git-branch",
         "photo" => "image",
         "gearshape" => "settings",

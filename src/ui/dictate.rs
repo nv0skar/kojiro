@@ -70,7 +70,7 @@ where
 pub async fn transcribe(wav: Vec<u8>) -> Result<String> {
     let set = kojiro_commons::store::Settings::load();
     let lang = set.dictation.language.clone();
-    match &set.dictation.engine {
+    match &set.dictation.endpoint(&set.providers) {
         Some(engine) => {
             let engine = engine.clone();
             // reqwest wants tokio: run it on the app's runtime.

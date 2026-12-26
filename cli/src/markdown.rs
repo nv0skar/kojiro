@@ -130,6 +130,8 @@ struct Renderer {
     in_code: bool,
     /// The open code block's fence language and text, highlighted when it closes.
     code: (String, String),
+    /// The open link's target: its text is clickable (OSC 8).
+    link: Option<String>,
 }
 
 impl Renderer {
@@ -138,6 +140,7 @@ impl Renderer {
         let mut out = Styled::new(text, s.color.unwrap_or(t().fg));
         out.bold = s.bold;
         out.italic = s.italic;
+        out.link = self.link.clone();
         out
     }
 
@@ -263,6 +266,9 @@ impl Renderer {
             Tag::Link { dest_url, .. } => {
                 // Citations show `[n]`; other links their text, in the link colour.
                 let cite = dest_url.starts_with("kojiro://");
+                if !cite {
+                    self.link = Some(dest_url.to_string());
+                }
                 if cite {
                     self.text(Styled::new("[", t().link));
                 }
@@ -328,6 +334,7 @@ impl Renderer {
                 self.styles.pop();
             }
             TagEnd::Link => {
+                self.link = None;
                 // A citation pushed two styles and opened a bracket.
                 if self.styles.len() >= 2 && self.styles[self.styles.len() - 1].bold && self.styles[self.styles.len() - 2].color == Some(t().link) && self.spans.iter().rev().any(|s| s.text == "[") {
                     self.styles.pop();
@@ -402,6 +409,7 @@ fn piece(row: &mut Row, like: &Styled, text: String) {
         && last.bold == like.bold
         && last.italic == like.italic
         && last.bg == like.bg
+        && last.link == like.link
     {
         last.text.push_str(&text);
         return;
@@ -741,6 +749,14 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("• x")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains('∑')), "{lines:?}");
         assert!(!lines.iter().any(|l| l.contains('$')), "{lines:?}");
+    }
+
+    #[test]
+    fn links_are_clickable() {
+        let rows = render("see [the docs](https://example.com/a) and [1](kojiro://doc/x/3)", 80);
+        let spans: Vec<&crate::tui::Styled> = rows.iter().flatten().collect();
+        assert!(spans.iter().any(|s| s.text.contains("the docs") && s.link.as_deref() == Some("https://example.com/a")));
+        assert!(spans.iter().all(|s| !s.link.as_deref().is_some_and(|l| l.starts_with("kojiro://"))), "citations stay kojiro's");
     }
 
     #[test]

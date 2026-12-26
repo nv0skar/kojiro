@@ -229,15 +229,19 @@ fn msg(r: &turso::Row) -> Result<Msg> {
 async fn index(c: &Connection) -> Result<Vec<Meta>> {
     let sql = format!(
         "SELECT c.id, c.title, c.folder, c.updated, c.pinned, (SELECT count(*) FROM msgs WHERE chat = c.id),
-         (SELECT substr(text, 1, {}) FROM msgs WHERE id = c.head), c.cwd, c.source IS NOT NULL, c.distill FROM chats c",
+         (SELECT substr(text, 1, {}) FROM msgs WHERE id = c.head), c.cwd, c.source IS NOT NULL, c.distill, c.source FROM chats c",
         Meta::PREVIEW
     );
     let (mut out, mut rows) = (Vec::new(), c.query(&sql, ()).await?);
     while let Some(r) = rows.next().await? {
+        let via = r.get::<Option<String>>(10)?.as_deref().and_then(crate::scan::harness_of).map(String::from);
+        let folder: Option<String> = r.get(2)?;
         out.push(Meta {
             id: r.get::<String>(0)?.parse()?,
             title: r.get(1)?,
-            folder: r.get(2)?,
+            // Imports used to file themselves under their harness's name: that's not a folder.
+            folder: folder.filter(|f| Some(f) != via.as_ref()),
+            via,
             updated: r.get::<i64>(3)? as u64,
             pinned: r.get::<i64>(4)? != 0,
             msgs: r.get::<i64>(5)? as usize,
@@ -403,6 +407,8 @@ pub type Reply<T> = oneshot::Sender<Result<T>>;
 pub enum Op {
     Save(Chat),
     Delete(Uuid),
+    /// Messages pruned from a chat: their rows, chunks and queue entries.
+    DeleteMsgs(Vec<Uuid>),
     /// Push + pull. Replies whether the remote had changes.
     Sync(Reply<bool>),
     Get(Uuid, Reply<Option<Chat>>),
@@ -1036,6 +1042,17 @@ async fn apply(writes: &mut Vec<Op>) -> bool {
         let r = match op {
             Op::Save(c) => store(c).await,
             Op::Delete(id) => remove(id).await,
+            Op::DeleteMsgs(ids) => async {
+                let c = locked().await?;
+                for id in ids {
+                    let id = id.to_string();
+                    c.execute("DELETE FROM msgs WHERE id = ?1", [id.clone()]).await?;
+                    c.execute("DELETE FROM chunks WHERE msg = ?1", [id.clone()]).await?;
+                    c.execute("DELETE FROM pending WHERE msg = ?1", [id]).await?;
+                }
+                Ok(())
+            }
+            .await,
             Op::Embedded { chat, msg, len, chunks } => embedded(chat, msg, len, chunks).await,
             Op::Distilled(chat, upto) => async {
                 let c = locked().await?;

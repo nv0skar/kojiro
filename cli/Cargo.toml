@@ -26,6 +26,8 @@ nucleo-matcher = "0.3.1"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 dirs = "7.0.0"
 base64 = "0.23.1"
+latex-rust = "3.0.3"
+resvg = "0.49"
 # Code blocks: the grammars the app already builds (same versions), highlighted with their queries.
 tree-sitter = "0.27.2"
 tree-sitter-bash = "0.23.3"

@@ -1,5 +1,6 @@
 //! `kojiro`: kojiro on the command line. Same data, providers and agents as the app (kojiro-commons).
 
+mod inline;
 mod highlight;
 mod markdown;
 mod theme;
@@ -143,8 +144,13 @@ enum Cmd {
         #[arg(long)]
         ids: bool,
     },
-    /// Delete a chat
-    Rm { chat: String },
+    /// Delete a chat, or (`--msg`) one message of it and what follows it on its branches
+    Rm {
+        chat: String,
+        /// Message id prefix (see `show --ids`)
+        #[arg(long)]
+        msg: Option<String>,
+    },
     /// Import Markdown chats, kojiro JSON, or folders of them (deduplicated, merged with existing)
     Import {
         paths: Vec<PathBuf>,
@@ -230,6 +236,9 @@ enum Cmd {
     },
     /// Print shell completions
     Completions { shell: clap_complete::Shell },
+    /// Print shell functions for your shell's config: `kq <question>` asks kojiro from the
+    /// prompt (in the repository you're in), `kq` alone opens it. E.g. `kojiro shell-init fish | source`
+    ShellInit { shell: String },
 }
 
 #[derive(Subcommand)]
@@ -586,6 +595,7 @@ async fn main() -> Result<()> {
                 None => {
                     let mut c = Chat::new();
                     c.title = text.lines().next().unwrap_or_default().chars().take(60).collect();
+                    c.cwd = tui::here();
                     c
                 }
             };
@@ -784,7 +794,7 @@ async fn main() -> Result<()> {
                     ago(c.updated).bright_black(),
                     if c.pinned { "📌 " } else { "" },
                     c.title.bold(),
-                    c.folder.as_ref().map(|f| format!("  {}", f.magenta())).unwrap_or_default()
+                    c.folder.as_ref().or(c.via.as_ref()).map(|f| format!("  {}", f.magenta())).unwrap_or_default()
                 );
             }
             Ok(())
@@ -813,13 +823,24 @@ async fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-            print!("{}", io::to_markdown(&c));
+            let md = io::to_markdown(&c);
+            // A terminal that draws images: formulas typeset, image attachments shown.
+            print!("{}", if inline::supported() { inline::render(&md) } else { md });
             Ok(())
         }
-        Cmd::Rm { chat } => {
+        Cmd::Rm { chat, msg } => {
             let link = Link::connect().await?;
             let chats = list(&link).await?;
             let c = find(&chats, &chat)?;
+            if let Some(prefix) = msg {
+                let full = link.chat(c.id).await?;
+                let id = msg_id(&full, &prefix)?;
+                if let Resp::Err(e) = link.ask(Req::Prune { chat: c.id, msg: id }).await? {
+                    bail!(e);
+                }
+                eprintln!("{} a message (and what followed it) from {}", "removed".red(), c.title);
+                return Ok(());
+            }
             link.ask(Req::Delete(c.id)).await?;
             eprintln!("{} {}", "deleted".red(), c.title);
             Ok(())
@@ -1089,6 +1110,14 @@ async fn main() -> Result<()> {
                     _ => {}
                 }
             }
+        }
+        Cmd::ShellInit { shell } => {
+            print!("{}", match shell.as_str() {
+                "fish" => "# kojiro: `kq <question>` asks from the prompt (in the repository you're in); `kq` opens kojiro.\nfunction kq\n    if test (count $argv) -eq 0\n        kojiro\n    else\n        kojiro chat -- \"$argv\"\n    end\nend\n",
+                "zsh" | "bash" | "sh" => "# kojiro: `kq <question>` asks from the prompt (in the repository you're in); `kq` opens kojiro.\nkq() { if [ $# -eq 0 ]; then kojiro; else kojiro chat -- \"$*\"; fi; }\n",
+                other => bail!("no shell functions for {other:?}: fish, zsh or bash"),
+            });
+            Ok(())
         }
         Cmd::Completions { shell } => {
             clap_complete::generate(shell, &mut Cli::command(), "kojiro", &mut std::io::stdout());

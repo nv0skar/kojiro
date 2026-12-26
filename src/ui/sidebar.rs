@@ -372,7 +372,8 @@ impl Kojiro {
         let id = c.id;
         let active = self.cur == Some(id);
         let picked = self.side.selected.contains(&id);
-        let live = self.live.as_ref().is_some_and(|l| l.chat == id);
+        // Generating here, or a harness session still being written (it updates as it goes).
+        let live = self.live.as_ref().is_some_and(|l| l.chat == id) || c.running();
         if self.side.renaming == Some(id) {
             return div().w_full().h(px(ROW)).flex().items_center().px_2().when(indent, |d| d.pl(px(28.))).child(Input::new(&self.side.rename).xsmall()).into_any_element();
         }
@@ -473,10 +474,20 @@ impl Kojiro {
                 out.extend(pinned.into_iter().map(|ix| Entry::Chat { ix, indent: false }));
             }
         }
-        if !self.set.folders.is_empty() {
+        // The settings' folders and every folder a chat is filed in (imports file themselves under
+        // their harness: "Claude Code"), or those chats would show nowhere.
+        let mut folders: Vec<String> = self.set.folders.clone();
+        for c in self.chats.iter() {
+            if let Some(f) = &c.folder
+                && !folders.contains(f)
+            {
+                folders.push(f.clone());
+            }
+        }
+        if !folders.is_empty() {
             out.push(Entry::Header("Folders".into()));
         }
-        for f in &self.set.folders {
+        for f in &folders {
             let ixs: Vec<usize> = (0..self.chats.len()).filter(|&i| self.chats[i].folder.as_ref() == Some(f) && hit(&self.chats[i])).collect();
             if ixs.is_empty() && !q.is_empty() {
                 continue;
@@ -490,7 +501,7 @@ impl Kojiro {
         // Date groups (chats are sorted newest first, so each group is contiguous).
         let mut groups: Vec<(&'static str, Vec<usize>)> = vec![];
         for (ix, c) in self.chats.iter().enumerate() {
-            if c.folder.is_some() || c.pinned || !hit(c) {
+            if c.folder.is_some() || c.pinned || c.via.is_some() || !hit(c) {
                 continue;
             }
             let g = age(c.updated);
@@ -502,6 +513,21 @@ impl Kojiro {
         for (label, ixs) in groups {
             let o = open(label);
             out.push(Entry::Section { label, count: ixs.len(), open: o });
+            if o {
+                out.extend(ixs.into_iter().map(|ix| Entry::Chat { ix, indent: false }));
+            }
+        }
+        // Then each harness's sessions in a section of their own (newest first, like the rest).
+        for h in [kojiro_commons::scan::Source::ClaudeCode.name(), kojiro_commons::scan::Source::Octomind.name()] {
+            let ixs: Vec<usize> = (0..self.chats.len()).filter(|&i| {
+                let c = &self.chats[i];
+                c.via.as_deref() == Some(h) && c.folder.is_none() && !c.pinned && hit(c)
+            }).collect();
+            if ixs.is_empty() {
+                continue;
+            }
+            let o = open(h);
+            out.push(Entry::Section { label: h, count: ixs.len(), open: o });
             if o {
                 out.extend(ixs.into_iter().map(|ix| Entry::Chat { ix, indent: false }));
             }

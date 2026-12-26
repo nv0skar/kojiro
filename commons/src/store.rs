@@ -145,6 +145,10 @@ pub struct Settings {
 pub struct Dictation {
     /// `Openai { base, key, model }` (e.g. `whisper-large-v3-turbo`); `None`: on device.
     pub engine: Option<Engine>,
+    /// Transcribe with this OpenAI-compatible provider's account (its base and key), whichever
+    /// provider chats; the model is `engine`'s, else `whisper-1`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     /// ISO 639-1 (`es`, `en`); `None`: the system's, or the model's guess.
     pub language: Option<String>,
 }
@@ -196,6 +200,22 @@ pub enum Engine {
     },
     /// An ACP agent from `providers`, by name.
     Acp { provider: String },
+}
+
+impl Dictation {
+    /// The endpoint transcription goes to: the chosen provider's account, else `engine`.
+    pub fn endpoint(&self, providers: &[Provider]) -> Option<Engine> {
+        let model = match &self.engine {
+            Some(Engine::Openai { model, .. }) if !model.is_empty() => model.clone(),
+            _ => "whisper-1".into(),
+        };
+        if let Some(name) = &self.provider
+            && let Some(Provider { backend: Backend::Openai { base, key, .. }, .. }) = providers.iter().find(|p| &p.name == name)
+        {
+            return Some(Engine::Openai { base: base.clone(), key: key.clone(), model });
+        }
+        self.engine.clone()
+    }
 }
 
 impl Engine {
@@ -263,11 +283,14 @@ pub struct Layout {
     pub timestamps: bool,
     /// Enter sends (Shift+Enter newline); otherwise ⌘Enter sends.
     pub send_on_enter: bool,
+    /// The prompt bar hidden (⌥⌘P shows it again): the conversation takes the whole height.
+    #[serde(default)]
+    pub hide_composer: bool,
 }
 
 impl Default for Layout {
     fn default() -> Self {
-        Self { ui_size: 12.0, padding: 0.1, composer_padding: None, bubbles: true, timestamps: true, send_on_enter: true }
+        Self { ui_size: 12.0, padding: 0.1, composer_padding: None, bubbles: true, timestamps: true, send_on_enter: true, hide_composer: false }
     }
 }
 
@@ -509,6 +532,14 @@ pub struct Step {
     /// The file it touched, when it says.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
+    /// Where in the reply it was issued: the reply's length (bytes) then. The apps show it there,
+    /// between the text before and after it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub at: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl Step {
@@ -539,6 +570,18 @@ impl Step {
         match steps.iter_mut().find(|s| s.id == u.id) {
             Some(s) => s.merge(u),
             None => steps.push(u),
+        }
+    }
+
+    /// [`Self::upsert`], a new step marked as issued when the reply was `at` bytes long (an
+    /// update never moves it).
+    pub fn upsert_at(steps: &mut Vec<Step>, mut u: Step, at: usize) {
+        match steps.iter_mut().find(|s| s.id == u.id) {
+            Some(s) => s.merge(u),
+            None => {
+                u.at = at;
+                steps.push(u)
+            }
         }
     }
 }
@@ -594,6 +637,29 @@ impl Chat {
 
     pub fn siblings(&self, m: &Msg) -> Vec<Uuid> {
         self.msgs.iter().filter(|o| o.parent == m.parent).map(|o| o.id).collect()
+    }
+
+    /// Removes message `id` and everything after it on its branches; the head moves to the
+    /// parent's newest leaf when it was among them. The removed ids (none when `id` isn't here).
+    pub fn prune(&mut self, id: Uuid) -> Vec<Uuid> {
+        let Some(parent) = self.get(id).map(|m| m.parent) else { return vec![] };
+        let mut gone = vec![id];
+        let mut i = 0;
+        while i < gone.len() {
+            let p = gone[i];
+            gone.extend(self.msgs.iter().filter(|m| m.parent == Some(p)).map(|m| m.id));
+            i += 1;
+        }
+        self.msgs.retain(|m| !gone.contains(&m.id));
+        for m in &mut self.msgs {
+            if m.reply_to.is_some_and(|r| gone.contains(&r)) {
+                m.reply_to = None;
+            }
+        }
+        if self.head.is_some_and(|h| gone.contains(&h)) {
+            self.head = parent.map(|p| self.leaf(p)).or_else(|| self.msgs.last().map(|m| self.leaf(m.id)));
+        }
+        gone
     }
 
     /// Follows the most recent child down to a leaf.
@@ -662,6 +728,33 @@ mod ref_tests {
         assert_eq!(Ref::links(&text), vec![("chat".into(), a, 0), ("doc".into(), b, 3)]);
         assert_eq!(Ref::plain(&text), format!("see @Notes and @paper.pdf, again kojiro://chat/{a}"));
         assert_eq!(Ref::plain("mail me @[x"), "mail me @[x");
+    }
+
+    #[test]
+    fn dictation_can_use_another_providers_account() {
+        let providers = vec![
+            Provider { name: "Claude".into(), backend: Backend::Acp { command: "x".into(), cwd: None, sandbox: false }, defaults: Default::default() },
+            Provider { name: "OpenAI".into(), backend: Backend::Openai { base: "https://api.openai.com/v1".into(), key: "k".into(), model: "gpt-5".into(), image_model: None, temperature: None, max_tokens: None, extra: None }, defaults: Default::default() },
+        ];
+        let d = Dictation { provider: Some("OpenAI".into()), ..Default::default() };
+        assert!(matches!(d.endpoint(&providers), Some(Engine::Openai { base, key, model }) if base.contains("openai") && key == "k" && model == "whisper-1"));
+        // An agent can't transcribe: back to the endpoint (here none: on device).
+        let d = Dictation { provider: Some("Claude".into()), ..Default::default() };
+        assert!(d.endpoint(&providers).is_none());
+    }
+
+    #[test]
+    fn prune_takes_the_turn_and_what_follows() {
+        let mut c = Chat::new();
+        let q = c.push(None, Role::User, "q".into(), vec![], None);
+        let a = c.push(Some(q), Role::Assistant, "a".into(), vec![], None);
+        let u = c.push(Some(a), Role::User, "/usage".into(), vec![], None);
+        let r = c.push(Some(u), Role::Assistant, "usage table".into(), vec![], None);
+        let gone = c.prune(u);
+        assert_eq!(gone, vec![u, r]);
+        assert_eq!(c.head, Some(a));
+        assert_eq!(c.msgs.len(), 2);
+        assert!(c.prune(u).is_empty(), "already gone");
     }
 
     #[test]

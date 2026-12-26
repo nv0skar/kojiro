@@ -94,6 +94,8 @@ pub struct SettingsView {
     sync: [Field; 2],
     /// Dictation endpoint: base URL, key, model; and the language.
     dictation: [Field; 4],
+    /// Dictation through an OpenAI-compatible provider's account (by name).
+    dictation_provider: Option<String>,
     /// Last applied settings (JSON) and the candidate seen on the previous tick.
     applied: String,
     pending: String,
@@ -311,6 +313,7 @@ impl SettingsView {
             prompt_file: field(&s.system_prompt_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default(), "none", window, cx),
             prompts_dir: field(&s.prompts_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(), "none", window, cx),
             skills_dir: field(&s.skills_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(), "none", window, cx),
+            dictation_provider: s.dictation.provider.clone(),
             dictation: {
                 let (base, key, model) = match &s.dictation.engine {
                     Some(crate::store::Engine::Openai { base, key, model }) => (base.clone(), key.clone(), model.clone()),
@@ -407,6 +410,7 @@ impl SettingsView {
         s.dictation = crate::store::Dictation {
             engine: (!base.is_empty()).then(|| crate::store::Engine::Openai { base, key: v(&self.dictation[1]), model: Some(v(&self.dictation[2])).filter(|m| !m.is_empty()).unwrap_or_else(|| "whisper-1".into()) }),
             language: Some(v(&self.dictation[3])).filter(|l| !l.is_empty()),
+            provider: self.dictation_provider.clone(),
         };
         let path = |f: &Field| Some(v(f)).filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
         (s.system_prompt_file, s.prompts_dir, s.skills_dir) = (path(&self.prompt_file), path(&self.prompts_dir), path(&self.skills_dir));
@@ -565,6 +569,20 @@ impl SettingsView {
             ], cx))
             .child(Self::card(Some("Folders"), folders.into_iter().chain([add_folder]).collect(), cx))
             .child(Self::card(Some("Dictation"), vec![
+                {
+                    // An OpenAI-compatible provider's account, whichever provider chats.
+                    let names: Vec<String> = self.providers.iter().filter(|p| !p.acp).map(|p| p.name.read(cx).value().to_string()).collect();
+                    let cur = self.dictation_provider.clone().unwrap_or_else(|| "Endpoint below".into());
+                    let me = cx.entity();
+                    let pick = Button::new("dict-provider").small().label(cur).dropdown_menu(move |mut m, _, _| {
+                        for name in std::iter::once(None).chain(names.iter().cloned().map(Some)) {
+                            let (me, label) = (me.clone(), name.clone().unwrap_or_else(|| "Endpoint below".into()));
+                            m = m.item(gpui_kit::component::menu::PopupMenuItem::new(label).on_click(move |_, _, cx| me.update(cx, |v, cx| { v.dictation_provider = name.clone(); cx.notify() })));
+                        }
+                        m
+                    });
+                    Self::row("Transcribe with", "A provider's account (its URL and key), whichever provider chats; the model below, else whisper-1.", pick, cx)
+                },
                 Self::row("Transcription endpoint", "OpenAI-compatible /audio/transcriptions: whisper.cpp's server, mlx-audio, Speaches, OpenAI. Blank: recognized on this Mac.",
                     div().w_full().child(Input::new(&self.dictation[0]).small()), cx),
                 Self::row("API key", "", div().w_full().child(Input::new(&self.dictation[1]).small()), cx),

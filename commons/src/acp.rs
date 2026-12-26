@@ -300,6 +300,7 @@ pub(crate) fn step_of(v: &Value) -> crate::store::Step {
         input: Step::cut(&input, Step::INPUT),
         output: Step::cut(out.trim_end(), Step::OUTPUT),
         path: v["locations"][0]["path"].as_str().unwrap_or_default().to_string(),
+        at: 0,
     }
 }
 
@@ -644,7 +645,9 @@ async fn session(
                             }
                             let r = cx2.send_request(PromptRequest::new(sid, blocks)).block_task().await;
                             router2.lock().unwrap().remove(&key);
-                            if let Some(u) = r.as_ref().ok().and_then(|r| r.usage.as_ref()) {
+                            // A harness command (`/usage`, `/context`) answers with all-zero usage: the
+                            // model didn't run, and kojiro reads "spent tokens" as "the model worked".
+                            if let Some(u) = r.as_ref().ok().and_then(|r| r.usage.as_ref()).filter(|u| u.input_tokens + u.output_tokens + u.cached_read_tokens.unwrap_or(0) + u.cached_write_tokens.unwrap_or(0) > 0) {
                                 tx.send(Ev::Tokens(crate::llm::Tokens {
                                     input: u.input_tokens,
                                     cache_read: u.cached_read_tokens.unwrap_or(0),
@@ -766,6 +769,9 @@ fn slash_command() {
             }
             if let crate::llm::Ev::Usage { used, size, cost } = &ev {
                 println!("usage: used={used} size={size} cost={cost:?}");
+            }
+            if let crate::llm::Ev::Tokens(k) = &ev {
+                println!("tokens: {k:?}");
             }
             match ev {
                 crate::llm::Ev::Delta(d) => out += &d,

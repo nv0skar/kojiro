@@ -40,6 +40,14 @@ impl Kojiro {
     }
 
     fn commands(&self) -> Vec<Item> {
+        // kojiro's own, for every provider; then the agent's (or the skills).
+        let own = Item { name: "diff".into(), description: "What changed in this chat's working folder (git diff)".into(), hint: Some("[path]".into()) };
+        let mut v = vec![own];
+        v.extend(self.provider_commands());
+        v
+    }
+
+    fn provider_commands(&self) -> Vec<Item> {
         match self.set.provider().map(|p| &p.backend) {
             Some(b) if b.is_acp() => self.acp_state.commands.iter().map(|c| Item { name: c.name.clone(), description: c.description.clone(), hint: c.hint.clone() }).collect(),
             // kojiro's own /compact, then the skills.

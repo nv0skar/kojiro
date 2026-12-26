@@ -17,6 +17,8 @@ pub enum Req {
     /// Replaces the whole chat (messages are upserted, see [`crate::db`]).
     Save(Chat),
     Delete(Uuid),
+    /// Remove a message and what follows it on its branches.
+    Prune { chat: Uuid, msg: Uuid },
     /// Push + pull against Turso Cloud now; the outcome arrives as [`Event::Synced`].
     Sync,
     /// Generate the reply to the chat's current branch with the active provider (or `provider`,
@@ -47,6 +49,9 @@ pub enum Req {
     Roots,
     /// A document page's text, as read.
     Page { doc: Uuid, page: usize },
+    /// A document's whole text from page `from` on, with page markers, up to a size; it says where
+    /// it stopped.
+    Document { doc: Uuid, from: usize },
     /// A document's file.
     DocPath(Uuid),
     /// Reclaim space: drop orphaned vectors, pages and page text, fold the WAL back.
@@ -125,14 +130,26 @@ pub struct Meta {
     /// [`crate::store::Chat::distill`].
     #[serde(default)]
     pub distill: Option<bool>,
+    /// The harness it came from (`Claude Code`, `octomind`): its own section in the lists.
+    #[serde(default)]
+    pub via: Option<String>,
 }
 
 impl Meta {
     pub const PREVIEW: usize = 300;
 
+    /// A harness session written to in the last 90 seconds: still running, most likely.
+    pub fn running(&self) -> bool {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        self.via.is_some() && now.saturating_sub(self.updated) < 90
+    }
+
     pub fn of(c: &Chat) -> Self {
         let preview = c.head.and_then(|h| c.get(h)).map_or(String::new(), |m| m.text.chars().take(Self::PREVIEW).collect());
-        Self { id: c.id, title: c.title.clone(), folder: c.folder.clone(), pinned: c.pinned, updated: c.updated, msgs: c.msgs.len(), preview, cwd: c.cwd.clone(), harness: c.source.is_some(), distill: c.distill }
+        let via = c.source.as_deref().and_then(crate::scan::harness_of).map(String::from);
+        // Imports used to file themselves under their harness's name: that's not a folder.
+        let folder = c.folder.clone().filter(|f| Some(f) != via.as_ref());
+        Self { id: c.id, title: c.title.clone(), folder, pinned: c.pinned, updated: c.updated, msgs: c.msgs.len(), preview, cwd: c.cwd.clone(), harness: c.source.is_some(), distill: c.distill, via }
     }
 }
 

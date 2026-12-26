@@ -136,6 +136,7 @@ impl Kernel {
             stop: AtomicBool::new(false),
         });
         *lock(&k.index) = k.read(Op::Index).await?.into_iter().map(|m| (m.id, m)).collect();
+        k.publish_live(); // nothing is being written yet (a crash may have left a stale list)
         if db::synced() {
             tokio::spawn(sync_every_minute(Arc::downgrade(&k)));
         }
@@ -185,6 +186,23 @@ impl Kernel {
         lock(&self.index).insert(id, Meta::of(&c));
         self.ops.send(Op::Save(c)).ok();
         self.emit(Event::Changed(id));
+    }
+
+    /// The replies being written, in `live.json` of the data folder: `[{chat, title, since}]`.
+    /// Terminals and status bars read the file (WezTerm's status line does), nothing polls kojiro.
+    fn publish_live(&self) {
+        let live: Vec<serde_json::Value> = {
+            let index = lock(&self.index);
+            lock(&self.live)
+                .iter()
+                .map(|(id, r)| serde_json::json!({"chat": id, "title": index.get(id).map_or("", |m| m.title.as_str()), "since": r.partial.started}))
+                .collect()
+        };
+        let dir = crate::store::dir();
+        let tmp = dir.join("live.json.tmp");
+        if std::fs::write(&tmp, serde_json::Value::Array(live).to_string()).is_ok() {
+            std::fs::rename(&tmp, dir.join("live.json")).ok();
+        }
     }
 
     /// A harness update: visible at once (index, `Changed`, `Get`), written later by `flush`.
@@ -239,6 +257,10 @@ impl Kernel {
                 Ok(mut p) if !p.is_empty() => Resp::Text(p.remove(0).1),
                 _ => Resp::Err(format!("no document {doc}")),
             },
+            Req::Document { doc, from } => match self.document(doc, from.max(1)).await {
+                Some(t) => Resp::Text(t),
+                None => Resp::Err(format!("no document {doc}")),
+            },
             Req::Page { doc, page } => match self.any_page(doc, page).await {
                 Some(t) => Resp::Text(t),
                 None => Resp::Err(format!("page {page} of {doc} has no text (an image or a scan kojiro hasn't read yet)")),
@@ -288,6 +310,19 @@ impl Kernel {
             }
             Req::Save(c) => {
                 self.save(c);
+                Resp::Ok
+            }
+            Req::Prune { chat, msg } => {
+                let Some(mut c) = self.current(chat).await else { return Resp::Err(format!("no chat {chat}")) };
+                if lock(&self.live).contains_key(&chat) {
+                    return Resp::Err("a reply is being written in that chat".into());
+                }
+                let gone = c.prune(msg);
+                if gone.is_empty() {
+                    return Resp::Err(format!("no message {msg} in that chat"));
+                }
+                self.save(c);
+                self.ops.send(Op::DeleteMsgs(gone)).ok();
                 Resp::Ok
             }
             Req::Delete(id) => {
@@ -408,6 +443,7 @@ impl Kernel {
                             let (ltx, lrx) = mpsc::unbounded_channel();
                             let partial = Partial { started: now(), ..Default::default() };
                             lock(&k.live).insert(chat, Running { partial, files: vec![], parent: Some(head), sources: vec![], tx: ltx.clone(), job: None });
+                            k.publish_live();
                             tokio::spawn(k.clone().pump(chat, lrx, set.clone()));
                             for e in seen.drain(..).chain([ev]) {
                                 ltx.send(e).ok();
@@ -597,6 +633,7 @@ impl Kernel {
         };
         let partial = Partial { started: now(), ..Default::default() };
         lock(&self.live).insert(c.id, Running { partial, files: vec![], parent: c.head, sources, tx, job });
+        self.publish_live();
         tokio::spawn(self.clone().pump(c.id, rx, set));
     }
 
@@ -606,7 +643,7 @@ impl Kernel {
                 match &ev {
                     Ev::Delta(t) => r.partial.text.push_str(t),
                     Ev::Thought(t) => r.partial.thought.push_str(t),
-                    Ev::Step(s) => crate::store::Step::upsert(&mut r.partial.steps, s.clone()),
+                    Ev::Step(s) => crate::store::Step::upsert_at(&mut r.partial.steps, s.clone(), r.partial.text.len()),
                     Ev::Plan(p) => r.partial.plan = p.clone(),
                     Ev::Refs(x) => r.partial.refs = x.clone(),
                     Ev::File(f) => r.files.push(f.clone()),
@@ -628,6 +665,7 @@ impl Kernel {
     /// reply also gets a title and folder when `auto_sort` is on.
     async fn finish(self: &Arc<Self>, chat: Uuid, r: Result<(), String>, set: &Settings) {
         let Some(run) = lock(&self.live).remove(&chat) else { return };
+        self.publish_live();
         let mut text = run.partial.text;
         if let Err(e) = r {
             text += &format!("\n\n> **Error:** {e}");
@@ -757,6 +795,25 @@ impl Kernel {
         tokio::task::spawn_blocking(move || docs::quick_page(doc, std::path::Path::new(&path), page)).await.ok().flatten()
     }
 
+    /// A whole document from page `from`, every page marked, up to 80,000 characters (about 20k
+    /// tokens); past that it says which page to continue from.
+    async fn document(&self, doc: Uuid, from: usize) -> Option<String> {
+        const MAX: usize = 80_000;
+        let path = self.read(|r| Op::DocPaths(vec![doc], r)).await.ok()?.pop()?.1;
+        let total = docs::Kind::of(&path).and_then(|k| docs::pages(std::path::Path::new(&path), k).ok()).unwrap_or(1);
+        let mut out = format!("{} (doc {doc}), {total} page{}\n\n", file_name(&path), if total == 1 { "" } else { "s" });
+        for p in from..=total {
+            let text = self.any_page(doc, p).await.unwrap_or_else(|| "(no text: an image or a scan not read yet)".into());
+            if out.len() + text.len() > MAX && p > from {
+                out += &format!("\n[stopped before page {p} of {total}: read_document with from = {p} continues]");
+                return Some(out);
+            }
+            out += &format!("[page {p}]\n{}\n\n", text.trim());
+        }
+        out += "[end of the document]";
+        Some(out)
+    }
+
     /// A referenced chat (its transcript) or document (a page, or its first pages), cut to 12,000
     /// characters (a chat keeps its end): (label, text).
     async fn referenced(&self, kind: &str, id: Uuid, page: usize) -> Option<(String, String)> {
@@ -788,7 +845,7 @@ impl Kernel {
                 }
                 let mut text: String = text.chars().take(MAX).collect();
                 if page == 0 && last < total {
-                    text += &format!("\n\n(doc {id}: {total} pages, the text above stops at page {last}; read_page reads the rest)");
+                    text += &format!("\n\n(doc {id}: {total} pages, the text above stops at page {last}; the kojiro tool read_document reads the whole document, from any page)");
                 }
                 Some((file_name(&path), text))
             }
@@ -1366,7 +1423,8 @@ fn watch(k: std::sync::Weak<Kernel>, roots: Vec<std::path::PathBuf>) -> Option<m
                 }
                 else => return,
             };
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            // Let a burst of writes settle (an agent appends a record at a time).
+            tokio::time::sleep(Duration::from_millis(300)).await;
             let mut paths = first;
             while let Ok(more) = rx.try_recv() {
                 paths.extend(more);
@@ -1413,6 +1471,45 @@ mod tests {
         // SAFETY: test-local; every test sets the same value before the DB is first opened.
         unsafe { std::env::set_var("KOJIRO_DIR", &d) };
         Kernel::open().await
+    }
+
+    /// A document no one asked to read still opens whole, from its own text, page-marked.
+    #[tokio::test]
+    async fn whole_documents_open_unread() -> Result<()> {
+        let k = test_kernel().await?;
+        let root = format!("doc{}", Uuid::new_v4().simple());
+        let folder = std::env::temp_dir().join(&root);
+        std::fs::create_dir_all(&folder)?;
+        std::fs::write(folder.join("notes.md"), "# Rings\n\nAn ideal is closed under multiplication by the ring.")?;
+        let id = Uuid::new_v4();
+        k.ops.send(Op::AddRoot(root.clone(), folder.to_string_lossy().into_owned(), true))?;
+        k.ops.send(Op::DocSet { id, root: root.clone(), rel: "notes.md".into(), kind: "md".into(), size: 1, mtime: 1, pages: 1 })?;
+        let Resp::Text(t) = k.handle(Req::Document { doc: id, from: 1 }).await else { panic!("no text") };
+        assert!(t.starts_with("notes.md (doc ") && t.contains("[page 1]\n# Rings") && t.contains("closed under multiplication") && t.ends_with("[end of the document]"), "{t}");
+        std::fs::remove_dir_all(&folder).ok();
+        Ok(())
+    }
+
+    /// Imported sessions belong to their harness, not to a folder: old imports filed under the
+    /// harness's name read as unfiled, and the index says where they came from.
+    #[tokio::test]
+    async fn imports_belong_to_their_harness() -> Result<()> {
+        let k = test_kernel().await?;
+        let mut c = Chat::new();
+        c.push(None, Role::User, "hi".into(), vec![], None);
+        c.source = Some("/home/x/.claude/projects/-home-x/abc.jsonl".into());
+        c.folder = Some("Claude Code".into());
+        k.handle(Req::Save(c.clone())).await;
+        let Resp::Index(i) = k.handle(Req::List).await else { panic!() };
+        let m = i.iter().find(|m| m.id == c.id).expect("indexed");
+        assert_eq!((m.via.as_deref(), m.folder.as_deref()), (Some("Claude Code"), None));
+        // A folder the user picked stays.
+        c.folder = Some("Work".into());
+        k.handle(Req::Save(c.clone())).await;
+        let Resp::Index(i) = k.handle(Req::List).await else { panic!() };
+        assert_eq!(i.iter().find(|m| m.id == c.id).and_then(|m| m.folder.as_deref()), Some("Work"));
+        k.handle(Req::Delete(c.id)).await;
+        Ok(())
     }
 
     /// Saves and deletes go to memory, the database and the event stream.

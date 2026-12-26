@@ -74,6 +74,48 @@ pub const KOJIRO: Theme = Theme {
     ],
 };
 
+/// Claude Code's dark theme: its orange, white text, grey secondary text, its green, red, yellow
+/// and periwinkle signals, on the terminal's own background.
+pub const CLAUDE_CODE: Theme = Theme {
+    bg: Color::Reset,
+    surface: rgb(38, 38, 38),
+    selected: rgb(55, 55, 55),
+    border: rgb(136, 136, 136),
+    keycap: rgb(55, 55, 55),
+    fg: rgb(255, 255, 255),
+    muted: rgb(153, 153, 153),
+    dim: rgb(117, 117, 117),
+    accent: rgb(215, 119, 87),
+    ok: rgb(78, 186, 101),
+    warn: rgb(255, 193, 7),
+    err: rgb(255, 107, 128),
+    code: rgb(177, 185, 249),
+    heading: rgb(215, 119, 87),
+    link: rgb(177, 185, 249),
+    math: rgb(235, 159, 127),
+    // comment, string, keyword, function, type, number, escape, constant, variable.builtin,
+    // parameter, member, attribute, tag, operator, punctuation, label, namespace.
+    syntax: [
+        rgb(117, 117, 117),
+        rgb(78, 186, 101),
+        rgb(215, 119, 87),
+        rgb(177, 185, 249),
+        rgb(255, 193, 7),
+        rgb(235, 159, 127),
+        rgb(72, 150, 140),
+        rgb(235, 159, 127),
+        rgb(215, 119, 87),
+        rgb(230, 230, 230),
+        rgb(177, 185, 249),
+        rgb(255, 193, 7),
+        rgb(215, 119, 87),
+        rgb(200, 200, 200),
+        rgb(153, 153, 153),
+        rgb(255, 193, 7),
+        rgb(177, 185, 249),
+    ],
+};
+
 static THEME: RwLock<Theme> = RwLock::new(KOJIRO);
 
 /// The current theme (a copy: cheap, and no lock held while painting).
@@ -111,6 +153,8 @@ pub fn names() -> Vec<String> {
         .collect();
     names.sort();
     names.dedup();
+    names.retain(|n| n != "kojiro" && n != "claude-code");
+    names.insert(0, "claude-code".into());
     names.insert(0, "kojiro".into());
     names
 }
@@ -121,8 +165,10 @@ fn file(name: &str) -> Option<PathBuf> {
 
 /// A theme by name; unknown names and unreadable files are kojiro's.
 pub fn load(name: &str) -> Theme {
-    if name == "kojiro" {
-        return KOJIRO;
+    match name {
+        "kojiro" => return KOJIRO,
+        "claude-code" => return CLAUDE_CODE,
+        _ => {}
     }
     table(name, 0).map_or(KOJIRO, |t| from_table(&t))
 }

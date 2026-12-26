@@ -13,6 +13,7 @@ pub mod docs;
 pub mod embed;
 pub mod engine;
 pub mod env;
+pub mod git;
 pub mod io;
 #[cfg(feature = "ipc")]
 pub mod ipc;
@@ -22,6 +23,7 @@ pub mod mcp;
 pub mod memory;
 pub mod prompt;
 pub mod proto;
+pub mod report;
 /// Every prompt kojiro sends, from `prompts.json` (checked and turned into constants by build.rs).
 pub mod prompts {
     include!(concat!(env!("OUT_DIR"), "/prompts.rs"));

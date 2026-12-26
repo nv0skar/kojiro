@@ -13,6 +13,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("clear", "start a new chat"),
     ("search", "search chats and documents: /search <words>"),
     ("rename", "rename this chat: /rename <title>"),
+    ("filter", "filter the chat list: /filter <words> (nothing clears it)"),
+    ("diff", "what changed in this chat's working folder (git diff)"),
     ("rename-folder", "rename a knowledge folder: /rename-folder <old> → <new>"),
     ("move", "move this chat to a folder: /move <folder> (- for none)"),
     ("pin", "pin or unpin this chat"),
@@ -258,6 +260,26 @@ impl App {
                     self.ask(Req::Save(c));
                     self.note(format!("distillation: {}", match mode { Some(true) => "always", Some(false) => "never", None => "follows the distiller" }), t().ok);
                 }
+            }
+            "diff" => {
+                let dir = self.opened().and_then(|c| c.cwd.clone()).map(std::path::PathBuf::from).or_else(|| {
+                    Settings::load().provider().and_then(|p| match &p.backend {
+                        kojiro_commons::store::Backend::Acp { cwd, sandbox, .. } => Some(kojiro_commons::acp::work_dir(&p.name, cwd.as_deref(), *sandbox)),
+                        _ => None,
+                    })
+                });
+                let dir = if arg.is_empty() { dir } else { Some(expand(arg)) };
+                match dir.map(|d| kojiro_commons::git::diff(&d)) {
+                    Some(Ok(md)) => self.output = Some((md, false)),
+                    Some(Err(e)) => self.note(format!("✗ {e:#}"), t().err),
+                    None => self.note("no working folder: /folder sets one, or /diff <path>", t().warn),
+                }
+            }
+            "filter" => {
+                self.filter = arg.to_string();
+                self.sel = 0;
+                (self.focus, self.full) = (Focus::List, false);
+                self.note(if arg.is_empty() { "filter cleared".to_string() } else { format!("filter: {arg}") }, t().dim);
             }
             "rename-folder" => match arg.split_once(" → ").or_else(|| arg.split_once(" -> ")).or_else(|| arg.split_once(char::is_whitespace)) {
                 Some((old, new)) if !new.trim().is_empty() => match self.ask(Req::RenameRoot(old.trim().to_string(), new.trim().to_string())) {

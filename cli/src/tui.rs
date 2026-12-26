@@ -93,11 +93,19 @@ pub(crate) struct Styled {
     pub bold: bool,
     pub italic: bool,
     pub bg: Option<Color>,
+    /// A link target (OSC 8): the terminal makes the text clickable.
+    pub link: Option<String>,
 }
 
 impl Styled {
     pub fn new(text: impl Into<String>, color: Color) -> Self {
-        Self { text: text.into(), color, bold: false, italic: false, bg: None }
+        Self { text: text.into(), color, bold: false, italic: false, bg: None, link: None }
+    }
+    /// Clickable in the terminal (OSC 8): a URL, or a file as `file://`.
+    pub fn link(mut self, to: impl Into<String>) -> Self {
+        let to: String = to.into();
+        self.link = Some(if to.starts_with('/') { format!("file://{to}") } else { to });
+        self
     }
     pub fn bold(mut self) -> Self {
         self.bold = true;
@@ -180,6 +188,13 @@ struct App {
     tokens: HashMap<Uuid, kojiro_commons::llm::Tokens>,
     /// The highlighted recent chat on the new-chat screen (↑↓ with nothing typed).
     rsel: Option<usize>,
+    /// Folded sections of the chat list, shared with the app (`Settings::collapsed`: folder names,
+    /// sections as `§Today`, `§Claude Code`…).
+    folded: std::collections::HashSet<String>,
+    /// The chat list's width at the last render: the wheel scrolls the pane under the pointer.
+    list_w: u16,
+    /// The terminal's title as last set (OSC 2).
+    term_title: String,
     /// Leave the TUI for this, then come back.
     suspend: Option<Suspend>,
     /// The highlighted slash command under the composer.
@@ -239,6 +254,9 @@ impl App {
             usage: HashMap::new(),
             tokens: HashMap::new(),
             rsel: None,
+            folded: Settings::load().collapsed.into_iter().collect(),
+            list_w: 0,
+            term_title: String::new(),
             suspend: None,
             ssel: 0,
             explorer: Default::default(),
@@ -376,11 +394,17 @@ impl App {
                 match ev {
                     Ev::Delta(t) => p.text.push_str(&t),
                     Ev::Thought(t) => p.thought.push_str(&t),
-                    Ev::Step(s) => kojiro_commons::store::Step::upsert(&mut p.steps, s),
+                    Ev::Step(s) => kojiro_commons::store::Step::upsert_at(&mut p.steps, s, p.text.len()),
                     Ev::Plan(pl) => p.plan = pl,
                     Ev::Refs(r) => p.refs = r,
                     Ev::Done(r) => {
-                        self.live.remove(&chat);
+                        let took = self.live.remove(&chat).map_or(0, |p| now().saturating_sub(p.started));
+                        // A reply that took a while: the terminal tells the desktop (OSC 9), so it
+                        // reaches you in another window or tab.
+                        if took >= 15 {
+                            let title = self.chats.iter().find(|c| c.id == chat).map_or("kojiro".to_string(), |c| c.title.clone());
+                            notify(&format!("{} · {title}", if r.is_ok() { "Reply ready" } else { "Reply failed" }));
+                        }
                         if let Err(e) = r {
                             self.note(format!("reply failed: {e}"), t().err);
                         }
@@ -422,14 +446,61 @@ impl App {
     }
 
     /// Indices of the chats the filter keeps (title or folder).
-    fn visible(&self) -> Vec<usize> {
+    /// The chats matching the filter, in the list's order (by section, newest first in each).
+    fn matching(&self) -> Vec<usize> {
         let q = self.filter.to_lowercase();
-        (0..self.chats.len())
+        let mut v: Vec<usize> = (0..self.chats.len())
             .filter(|&i| {
                 let c = &self.chats[i];
-                q.is_empty() || c.title.to_lowercase().contains(&q) || c.folder.as_deref().is_some_and(|f| f.to_lowercase().contains(&q))
+                q.is_empty() || c.title.to_lowercase().contains(&q) || c.folder.as_deref().or(c.via.as_deref()).is_some_and(|f| f.to_lowercase().contains(&q))
             })
-            .collect()
+            .collect();
+        v.sort_by_key(|&i| self.section(i).0);
+        v
+    }
+
+    /// The chats the list shows, in its order: those of open sections (all while filtering).
+    fn visible(&self) -> Vec<usize> {
+        let filtering = !self.filter.is_empty();
+        self.matching().into_iter().filter(|&i| filtering || !self.folded.contains(&self.section(i).2)).collect()
+    }
+
+    /// The section a chat sits in, as the app's sidebar has them: (order, label, fold key).
+    /// Pinned, folders, Today … Older, then each harness's sessions.
+    fn section(&self, i: usize) -> ((u8, u8, String), String, String) {
+        let c = &self.chats[i];
+        if c.pinned {
+            return ((0, 0, String::new()), "Pinned".into(), "§Pinned".into());
+        }
+        if let Some(f) = &c.folder {
+            return ((1, 0, f.to_lowercase()), f.clone(), f.clone());
+        }
+        if let Some(h) = HARNESSES.iter().position(|h| c.via.as_deref() == Some(*h)) {
+            return ((3, h as u8, String::new()), HARNESSES[h].into(), format!("§{}", HARNESSES[h]));
+        }
+        let (n, label) = match now().saturating_sub(c.updated) / 86_400 {
+            0 => (0, "Today"),
+            1 => (1, "Yesterday"),
+            2..7 => (2, "Previous 7 days"),
+            7..30 => (3, "Previous 30 days"),
+            _ => (4, "Older"),
+        };
+        ((2, n, String::new()), label.into(), format!("§{label}"))
+    }
+
+    /// Folds or unfolds a section (remembered, and shared with the app's sidebar).
+    fn fold(&mut self, key: String) {
+        if !self.folded.remove(&key) {
+            self.folded.insert(key);
+        }
+        // Tests fold too: they must not touch the settings of whoever runs them.
+        if cfg!(test) {
+            return;
+        }
+        let mut s = Settings::load();
+        s.collapsed = self.folded.iter().cloned().collect();
+        s.collapsed.sort();
+        s.save().ok();
     }
 
     fn selected(&self) -> Option<&Meta> {
@@ -471,6 +542,7 @@ impl App {
         let mut c = self.opened().cloned().unwrap_or_else(|| {
             let mut c = Chat::new();
             c.title = text.lines().next().unwrap_or_default().chars().take(60).collect();
+            c.cwd = here();
             c
         });
         if self.live.contains_key(&c.id) {
@@ -524,6 +596,13 @@ impl App {
             return self.on_palette_key(code, mods);
         }
         // ⇧⌘L (with the kitty keyboard protocol, which reports ⌘), or Ctrl-P anywhere.
+        // ⌘O (or ⌃O, Claude Code's key): reasoning and tool calls in full, or compact. Anywhere,
+        // typing included.
+        if matches!(code, KeyCode::Char('o' | 'O')) && (mods.contains(KeyModifiers::SUPER) || mods.contains(KeyModifiers::CONTROL)) {
+            self.thoughts = !self.thoughts;
+            self.note(if self.thoughts { "showing reasoning and tool calls in full (⌘O)" } else { "reasoning and tool calls compact (⌘O)" }, t().dim);
+            return;
+        }
         let palette_key = matches!(code, KeyCode::Char('l' | 'L')) && mods.contains(KeyModifiers::SUPER | KeyModifiers::SHIFT);
         if palette_key || code == KeyCode::Char('p') && mods.contains(KeyModifiers::CONTROL) {
             return self.open_palette();
@@ -580,6 +659,7 @@ impl App {
         if self.focus == Focus::Compose && self.tab == Tab::Chats {
             match code {
                 // Esc interrupts a reply being written (with nothing typed), else leaves the prompt.
+                KeyCode::Esc if self.output.is_some() => self.output = None,
                 KeyCode::Esc if self.input.is_empty() && self.open.is_some_and(|id| self.live.contains_key(&id)) => self.run(Action::Stop),
                 KeyCode::Esc => self.focus = Focus::Thread,
                 KeyCode::Enter if mods.contains(KeyModifiers::ALT) => self.input.push('\n'),
@@ -659,6 +739,7 @@ impl App {
             (KeyCode::PageUp, _) => self.scroll += 15,
             (KeyCode::Char('G'), _) => self.scroll = 0,
             (KeyCode::Enter | KeyCode::Char('o') | KeyCode::Right | KeyCode::Char('l'), Focus::List) => self.open_selected(),
+            (KeyCode::Esc, _) if self.output.is_some() => self.output = None,
             (KeyCode::Esc, _) if !self.marked.is_empty() => self.marked.clear(),
             (KeyCode::Esc, Focus::Thread) if self.msel.is_some() => self.msel = None,
             (KeyCode::Left | KeyCode::Char('h') | KeyCode::Esc, _) => self.focus = Focus::List,
@@ -669,6 +750,13 @@ impl App {
                         None => self.marked.push(id),
                     }
                     self.sel = (self.sel + 1).min(n.saturating_sub(1));
+                }
+            }
+            // `z`: fold the selected chat's section (shared with the app's sidebar).
+            (KeyCode::Char('z'), Focus::List) => {
+                if let Some(&ci) = self.visible().get(self.sel) {
+                    let key = self.section(ci).2;
+                    self.fold(key);
                 }
             }
             (KeyCode::Char('*'), _) => {
@@ -688,7 +776,13 @@ impl App {
             (KeyCode::Char('O'), Focus::Thread) => self.open_citations(true),
             (KeyCode::Char('i') | KeyCode::Enter, _) => self.focus = Focus::Compose,
             (KeyCode::Char('n'), _) => self.run(Action::New),
-            (KeyCode::Char('/'), _) => self.run(Action::Filter),
+            // `/` starts a command in the prompt (filtering the list is `/filter <words>`).
+            (KeyCode::Char('/'), _) => {
+                self.focus = Focus::Compose;
+                if self.input.is_empty() {
+                    self.input.push('/');
+                }
+            }
             (KeyCode::Char('r'), _) => self.run(Action::Rename),
             (KeyCode::Char('m'), _) => self.run(Action::Move),
             (KeyCode::Char('p'), _) => self.run(Action::Pin),
@@ -818,15 +912,23 @@ impl App {
         }
     }
 
-    fn on_wheel(&mut self, up: bool) {
+    /// The wheel scrolls the pane under the pointer (`col`), whichever has the focus.
+    fn on_wheel(&mut self, up: bool, col: u16) {
         if self.palette.is_some() {
             return self.palette_wheel(up);
         }
+        let over_list = !self.full && col < self.list_w;
+        match self.tab {
+            Tab::Chats if over_list && up => self.sel = self.sel.saturating_sub(3),
+            Tab::Chats if over_list => self.sel = (self.sel + 3).min(self.visible().len().saturating_sub(1)),
+            Tab::Chats if up => self.scroll += 3,
+            Tab::Chats => self.scroll = self.scroll.saturating_sub(3),
+            _ => {}
+        }
+        if self.tab == Tab::Chats {
+            return;
+        }
         match (self.tab, self.focus) {
-            (Tab::Chats, Focus::List) if up => self.sel = self.sel.saturating_sub(3),
-            (Tab::Chats, Focus::List) => self.sel = (self.sel + 3).min(self.visible().len().saturating_sub(1)),
-            (Tab::Chats, _) if up => self.scroll += 3,
-            (Tab::Chats, _) => self.scroll = self.scroll.saturating_sub(3),
             (Tab::Harnesses, _) if up => self.fsel = self.fsel.saturating_sub(1),
             (Tab::Harnesses, _) => self.fsel = (self.fsel + 1).min(self.found.len().saturating_sub(1)),
             _ => {}
@@ -865,6 +967,20 @@ impl App {
         .into_any()
     }
 
+    /// The terminal's window/tab title (OSC 2), written to the tty only when it changes.
+    fn set_term_title(&mut self, title: &str) {
+        let t = format!("{title} · kojiro");
+        if t == self.term_title {
+            return;
+        }
+        let clean: String = t.chars().filter(|c| !c.is_control()).collect();
+        if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+            use std::io::Write as _;
+            write!(tty, "\x1b]2;{clean}\x07").ok();
+        }
+        self.term_title = t;
+    }
+
     fn view_footer(&self) -> AnyElement<'static> {
         if let Some((kind, text)) = &self.edit {
             let label = match kind {
@@ -887,9 +1003,9 @@ impl App {
             (Tab::Chats, Focus::Compose) => "⏎ send · ⌥⏎ newline · / commands · ⇥ complete · esc leave",
             (Tab::Chats, Focus::Thread) if self.msel.is_some() => "R reply · e edit · g retry · < > branches · F fork · y copy · o sources · esc done",
             (Tab::Chats, _) if !self.marked.is_empty() => "␣ mark · * all · p pin · m folder · d delete · esc unmark",
-            (Tab::Chats, _) => "/ commands · ^P everything · i write · [ ] messages · q quit",
+            (Tab::Chats, _) => "/ commands · ^P command palette · ⌘O reasoning · i write · [ ] messages · q quit",
             (Tab::Search, _) => "⏎ search · ↑↓ pick · → open · ^F scope · esc back",
-            _ => "^P everything · esc back · q quit",
+            _ => "^P command palette · esc back · q quit",
         };
         let left = match self.notice.as_ref().filter(|(t, _, _)| t.elapsed() < Duration::from_secs(6)) {
             Some((_, text, color)) => Styled::new(format!("  {text}"), *color),
@@ -950,27 +1066,59 @@ impl App {
         let y0 = 0;
         let list_w = if self.full { 0 } else { (w / 3).clamp(28, 48) };
         let rows = h.saturating_sub(2) as usize;
+        self.list_w = list_w;
         let visible = self.visible();
         self.sel = self.sel.min(visible.len().saturating_sub(1));
-        let start = self.sel.saturating_sub(rows.saturating_sub(1)).min(self.sel.saturating_sub(rows / 2));
+        // The list's lines: every section opens with its header (a folded one shows only that).
+        enum Line {
+            Head(String, String, usize, bool),
+            Chat(usize, usize),
+        }
+        let filtering = !self.filter.is_empty();
+        let mut lines_: Vec<Line> = vec![];
+        let mut vi = 0;
+        let matching = self.matching();
+        let mut k = 0;
+        while k < matching.len() {
+            let (order, label, key) = self.section(matching[k]);
+            let members: Vec<usize> = matching[k..].iter().copied().take_while(|&i| self.section(i).0 == order).collect();
+            k += members.len();
+            let folded = !filtering && self.folded.contains(&key);
+            lines_.push(Line::Head(label, key, members.len(), folded));
+            if !folded {
+                for ci in members {
+                    lines_.push(Line::Chat(vi, ci));
+                    vi += 1;
+                }
+            }
+        }
+        let at = lines_.iter().position(|l| matches!(l, Line::Chat(i, _) if *i == self.sel)).unwrap_or(0);
+        let start = at.saturating_sub(rows.saturating_sub(1)).min(at.saturating_sub(rows / 2));
         let inner = list_w.saturating_sub(5) as usize;
         let mut clicks = vec![];
-        let list: Vec<AnyElement<'static>> = if visible.is_empty() {
-            vec![empty_state(if self.filter.is_empty() { "No chats" } else { "No match" }, if self.filter.is_empty() { "n starts one" } else { "esc in / clears the filter" })]
+        let list: Vec<AnyElement<'static>> = if lines_.is_empty() {
+            vec![empty_state(if self.filter.is_empty() { "No chats" } else { "No match" }, if self.filter.is_empty() { "n starts one" } else { "/filter with nothing clears it" })]
         } else {
-            visible
+            lines_
                 .iter()
                 .enumerate()
                 .skip(start)
                 .take(rows)
-                .map(|(i, &ci)| {
+                .map(|(row, line)| {
+                    let y = y0 + 1 + (row - start) as u16;
+                    let (i, ci) = match *line {
+                        Line::Head(ref label, ref key, n, folded) => {
+                            clicks.push((0, y, list_w, y + 1, Action::Section(key.clone())));
+                            return spans(vec![Styled::new(format!(" {} {label}", if folded { "▸" } else { "▾" }), t().muted).bold(), Styled::new(format!("  {n}"), t().dim)], None);
+                        }
+                        Line::Chat(i, ci) => (i, ci),
+                    };
                     let c = &self.chats[ci];
                     let on = i == self.sel;
-                    let y = y0 + 1 + (i - start) as u16;
                     clicks.push((0, y, list_w, y + 1, Action::Row(i)));
                     let mark = if self.marked.contains(&c.id) {
                         Styled::new("✓ ", t().accent)
-                    } else if self.live.contains_key(&c.id) {
+                    } else if self.live.contains_key(&c.id) || c.running() {
                         Styled::new(format!("{} ", spinner()), t().code)
                     } else if c.pinned {
                         Styled::new("• ", t().warn)
@@ -1010,7 +1158,7 @@ impl App {
             boxed.push(vec![Styled::new("📎 ", t().dim), Styled::new(f.name.clone(), t().dim)]);
         }
         if self.input.is_empty() && self.focus != Focus::Compose {
-            boxed.push(vec![Styled::new("> ", t().dim), Styled::new("Ask anything · / for commands · ^P for everything", t().dim)]);
+            boxed.push(vec![Styled::new("> ", t().dim), Styled::new("Ask anything · / for commands · ^P command palette", t().dim)]);
         } else {
             let wrapped = self.prompt_rows(caret, width.saturating_sub(2));
             let keep = wrapped.len().min(6);
@@ -1037,13 +1185,16 @@ impl App {
         self.ssel = self.ssel.min(slash.len().saturating_sub(1));
         let pop_start = self.ssel.saturating_sub(pop_n.saturating_sub(1));
         let compose_h = boxed.len() as u16 + 2;
-        let thread_h = h.saturating_sub(compose_h + pop_n as u16);
+        // A command's output: a panel above the prompt (at most 40% of the pane, its tail), the
+        // conversation still above it; Esc closes it.
+        let out_rows: Vec<Row> = self.output.as_ref().map(|(o, _)| md_lines(o.trim_end(), width.saturating_sub(2))).unwrap_or_default();
+        let out_h = if self.output.is_some() { (out_rows.len() as u16 + 2).min(h * 2 / 5).max(3) } else { 0 };
+        let thread_h = h.saturating_sub(compose_h + pop_n as u16 + out_h);
         let jump = self.jump.take();
         let mut scroll_to = None;
         let mut picked: Option<(usize, usize)> = None;
-        let (title, lines) = match (&self.output, self.opened()) {
-            (Some((out, running)), _) => (format!("Output{}", if *running { format!(" {}", spinner()) } else { String::new() }), md_lines(out, width)),
-            (None, Some(c)) => {
+        let (title, lines) = match self.opened() {
+            Some(c) => {
                 let (lines, at) = thread_lines_at(c, self.live.get(&c.id), width, self.thoughts);
                 // A search hit or the message cursor: bring its message into view.
                 if let Some(m) = jump
@@ -1056,7 +1207,7 @@ impl App {
                 }
                 (c.title.clone(), lines)
             }
-            (None, None) => ("New chat".into(), vec![]),
+            None => ("New chat".into(), vec![]),
         };
         if let Some(v) = scroll_to {
             self.scroll = v;
@@ -1070,21 +1221,23 @@ impl App {
             let branches = c.msgs.iter().filter(|m| c.siblings(m).len() > 1).count();
             format!("{folder}{} msgs{}", c.thread().len(), if branches > 0 { format!(" · {branches} branches") } else { String::new() })
         });
-        let body_rows = thread_h.saturating_sub(1) as usize;
+        // No title row: the chat's title (and where it's from) goes to the terminal's title bar.
+        self.set_term_title(&match &meta {
+            Some(m) => format!("{title} — {m}"),
+            None => title.clone(),
+        });
+        let body_rows = thread_h as usize;
         self.scroll = self.scroll.min(lines.len().saturating_sub(body_rows));
         let end = lines.len() - self.scroll;
         let start = end.saturating_sub(body_rows);
-        let mut shown: Vec<AnyElement<'static>> = vec![spans(
-            vec![Styled::new(fit(&title, width.saturating_sub(20)), if self.focus == Focus::Thread { t().fg } else { t().muted }).bold(), Styled::new(meta.map(|m| format!("  {m}")).unwrap_or_default(), t().dim)],
-            None,
-        )];
+        let mut shown: Vec<AnyElement<'static>> = vec![];
         if lines.is_empty() && self.open.is_none() {
             // A new chat: the recent ones under it, a click away (the list itself is /chats).
             let mut recent: Vec<&Meta> = self.chats.iter().collect();
             recent.sort_by_key(|c| std::cmp::Reverse(c.updated));
             shown.push(spans(vec![], None));
             shown.push(spans(vec![Styled::new("What are we working on?", t().fg).bold()], None));
-            shown.push(spans(vec![Styled::new("type below · / for commands · ↑↓ ⏎ open a recent chat · ^P opens any chat", t().dim)], None));
+            shown.push(spans(vec![Styled::new("type below · / for commands · ↑↓ ⏎ open a recent chat · ^P command palette", t().dim)], None));
             shown.push(spans(vec![], None));
             if !recent.is_empty() {
                 shown.push(spans(vec![Styled::new("Recent", t().muted).bold()], None));
@@ -1101,7 +1254,7 @@ impl App {
                 self.regions.push((x0, y, w, y + 1, Action::Open(c.id)));
             }
         } else if lines.is_empty() {
-            shown.push(empty_state("Empty chat", "type below · / for commands · ^P for everything"));
+            shown.push(empty_state("Empty chat", "type below · / for commands · ^P command palette"));
         } else {
             shown.extend(lines[start..end].iter().enumerate().map(|(i, r)| {
                 // The cursor's message: its gutter turns into an accent bar.
@@ -1139,8 +1292,20 @@ impl App {
         let x0 = w - right_w;
         // Underneath everything else in the pane (clicks look at the newest regions first).
         self.regions.insert(0, (x0, y0, w, y0 + thread_h, Action::Focus(Focus::Thread)));
-        self.regions.insert(0, (x0, y0 + thread_h, w, y0 + thread_h + compose_h, Action::Focus(Focus::Compose)));
-        let right = element! { View(width: right_w, height: h, flex_direction: FlexDirection::Column) { #(thread) #(compose) #(pop) } }.into_any();
+        self.regions.insert(0, (x0, y0 + thread_h + out_h, w, y0 + thread_h + out_h + compose_h, Action::Focus(Focus::Compose)));
+        let output: Vec<AnyElement<'static>> = self.output.as_ref().map(|(_, running)| {
+            let title = format!(" output{} ", if *running { format!(" {}", spinner()) } else { " · esc closes".into() });
+            let body = out_h.saturating_sub(2) as usize;
+            let rows: Vec<AnyElement<'static>> = out_rows[out_rows.len().saturating_sub(body)..].iter().map(|r| spans(r.clone(), None)).collect();
+            element! {
+                View(width: right_w, height: out_h, border_style: BorderStyle::Round, border_color: t().border, flex_direction: FlexDirection::Column, padding_left: 1, overflow: Overflow::Hidden) {
+                    #(spans(vec![Styled::new(title, t().dim)], None))
+                    #(rows)
+                }
+            }
+            .into_any()
+        }).into_iter().collect();
+        let right = element! { View(width: right_w, height: h, flex_direction: FlexDirection::Column) { #(thread) #(output) #(compose) #(pop) } }.into_any();
         if self.full { vec![right] } else { vec![left, right] }
     }
 
@@ -1367,7 +1532,7 @@ fn thread_lines_at(c: &Chat, live: Option<&Partial>, width: usize, thoughts: boo
                     }
                 } else {
                     let words = m.thought.split_whitespace().count();
-                    out.push(gutter("✻ ", t().dim, vec![Styled::new(format!("Thought · {words} words"), t().dim).italic()]));
+                    out.push(gutter("✻ ", t().dim, vec![Styled::new(format!("Thought · {words} words "), t().dim).italic(), Styled::new("(⌘O to expand)", t().dim)]));
                 }
             }
             out.extend(refs_line(&m.refs, w));
@@ -1437,7 +1602,10 @@ fn step_lines(steps: &[kojiro_commons::store::Step], plan: &[kojiro_commons::sto
             "failed" => ("✗", t().err),
             _ => ("…", t().warn),
         };
-        out.push(vec![Styled::new("⏺ ", if s.status == "failed" { t().err } else { t().ok }), Styled::new(fit(&s.title, w.saturating_sub(6)), t().fg).bold(), Styled::new(format!(" {mark}"), color)]);
+        let title = Styled::new(fit(&s.title, w.saturating_sub(6)), t().fg).bold();
+        // A step on a file: ⌘-click opens it.
+        let title = if s.path.starts_with('/') { title.link(s.path.clone()) } else { title };
+        out.push(vec![Styled::new("⏺ ", if s.status == "failed" { t().err } else { t().ok }), title, Styled::new(format!(" {mark}"), color)]);
         let body: Vec<&str> = s.output.lines().filter(|l| !l.trim().is_empty()).collect();
         if full {
             // Highlighted like code in replies: the command as bash, a diff as diff, …
@@ -1454,7 +1622,7 @@ fn step_lines(steps: &[kojiro_commons::store::Step], plan: &[kojiro_commons::sto
                 out.push(r);
             }
         } else if let Some(first) = body.first() {
-            let more = if body.len() > 1 { format!("  (+{} lines · t)", body.len() - 1) } else { String::new() };
+            let more = if body.len() > 1 { format!("  (+{} lines · ⌘O)", body.len() - 1) } else { String::new() };
             out.push(vec![Styled::new("  ⎿ ", t().dim), Styled::new(fit(first, w.saturating_sub(8 + more.len())), t().dim), Styled::new(more, t().dim)]);
         }
     }
@@ -1492,13 +1660,33 @@ fn spans(parts: Vec<Styled>, bg: Option<Color>) -> AnyElement<'static> {
         View(height: 1, background_color: bg, flex_direction: FlexDirection::Row, overflow: Overflow::Hidden, flex_shrink: 0.0) {
             #(parts.into_iter().map(|p| element! {
                 View(background_color: p.bg, flex_shrink: 0.0) {
-                    Text(content: p.text, color: p.color, weight: if p.bold { Weight::Bold } else { Weight::Normal }, italic: p.italic, wrap: TextWrap::NoWrap)
+                    Text(content: p.text, color: p.color, weight: if p.bold { Weight::Bold } else { Weight::Normal }, italic: p.italic, wrap: TextWrap::NoWrap, hyperlink: p.link)
                 }
             }))
         }
     }
     .into_any()
 }
+
+/// Where a new chat started here works: the git repository kojiro was started in (an agent then
+/// works in it, as Claude Code does in the folder it starts in); elsewhere, nowhere in particular.
+pub(crate) fn here() -> Option<String> {
+    let dir = std::env::current_dir().ok()?;
+    kojiro_commons::git::root(&dir).map(|r| r.to_string_lossy().into_owned())
+}
+
+/// A desktop notification through the terminal (OSC 9: WezTerm, iTerm2, Ghostty, Windows
+/// Terminal; others ignore it).
+fn notify(text: &str) {
+    let clean: String = text.chars().filter(|c| !c.is_control() && *c != ';').take(200).collect();
+    if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+        use std::io::Write as _;
+        write!(tty, "\x1b]9;{clean}\x07").ok();
+    }
+}
+
+/// The harnesses whose sessions get a section of the chat list.
+const HARNESSES: [&str; 2] = ["Claude Code", "octomind"];
 
 /// A rounded box of exactly `width`×`height` with the title set into its top border:
 /// `╭─ Title ──────── meta ─╮`. Focused panels get the accent border.
@@ -1628,8 +1816,8 @@ fn Root(props: &RootProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         match ev {
             TerminalEvent::Key(k) if k.kind != KeyEventKind::Release => a.on_key(k.code, k.modifiers),
             TerminalEvent::FullscreenMouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => a.on_click(m.column, m.row),
-            TerminalEvent::FullscreenMouse(m) if m.kind == MouseEventKind::ScrollUp => a.on_wheel(true),
-            TerminalEvent::FullscreenMouse(m) if m.kind == MouseEventKind::ScrollDown => a.on_wheel(false),
+            TerminalEvent::FullscreenMouse(m) if m.kind == MouseEventKind::ScrollUp => a.on_wheel(true, m.column),
+            TerminalEvent::FullscreenMouse(m) if m.kind == MouseEventKind::ScrollDown => a.on_wheel(false, m.column),
             _ => return,
         }
         tick += 1;
@@ -1660,6 +1848,7 @@ mod tests {
     fn app() -> App {
         let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
         let mut a = App::new(rt.handle().clone(), None);
+        a.folded.clear(); // the tests' list, not the folds of whoever runs them
         let mut c = Chat::new();
         c.title = "Galois groups of cyclotomic fields".into();
         c.folder = Some("Math".into());
@@ -1748,8 +1937,10 @@ mod tests {
     fn clicks_hit_regions() {
         let mut a = app();
         (a.full, a.focus) = (false, Focus::List);
+        a.folded.clear(); // not the folds of whoever runs the tests
         a.view(110, 18);
-        a.on_click(5, 2); // second chat row (no tab bar: the list starts at the top)
+        // Rows: Pinned header, the pinned chat, Today header, the second chat.
+        a.on_click(5, 4);
         assert_eq!(a.sel, 1);
         a.full = true;
         a.palette = Some(Palette::test("show the chat list"));

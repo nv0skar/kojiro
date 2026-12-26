@@ -105,6 +105,16 @@ struct SearchArgs {
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ReadDocument {
+    /// Document id, from a search hit, a citation (`kojiro://doc/<doc>/<page>`) or a passage
+    /// kojiro attached.
+    doc: String,
+    /// Start at this page (default 1); a long document comes in parts, each saying where the next
+    /// one starts.
+    from: Option<usize>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ReadPage {
     /// Document id, from a search hit or a citation (`kojiro://doc/<doc>/<page>`).
     doc: String,
@@ -136,7 +146,7 @@ fn err(e: anyhow::Error) -> String {
 
 #[rmcp::tool_handler(
     name = "kojiro",
-    instructions = "kojiro is the user's chat history and knowledge folders (their documents: PDFs, notes, pages). In a kojiro chat, kojiro attaches what a message needs to the message itself: passages it found (numbered sources with their doc id) and anything the user referenced with @. Those are already in your context. Use these tools to go further: search for more, read_page for other pages of a document, read_chat for a chat. The documents are kojiro's to serve; don't look for them on disk."
+    instructions = "kojiro is the user's chat history and knowledge folders (their documents: PDFs, notes, pages). In a kojiro chat, kojiro attaches what a message needs to the message itself: passages it found (numbered sources with their doc id) and anything the user referenced with @. Those are already in your context. Use these tools to go further: search for more, read_page for one page of a document, read_document for a whole document (when passages or a summary aren't enough), read_chat for a chat. The documents are kojiro's to serve; don't look for them on disk."
 )]
 impl rmcp::ServerHandler for KojiroServer {}
 
@@ -214,6 +224,15 @@ impl KojiroServer {
     async fn read_page(&self, Parameters(a): Parameters<ReadPage>) -> Result<String, String> {
         let doc = a.doc.parse().map_err(|e: uuid::Error| e.to_string())?;
         match self.link().await?.ask(Req::Page { doc, page: a.page }).await.map_err(err)? {
+            Resp::Text(t) => Ok(t),
+            _ => Err("unexpected answer".into()),
+        }
+    }
+
+    #[tool(description = "The whole text of a knowledge-folder document, every page marked, in parts of about 20k tokens (each says where the next starts). For when passages or a summary aren't enough: a document not distilled, a summary that missed something, a question about all of it.")]
+    async fn read_document(&self, Parameters(a): Parameters<ReadDocument>) -> Result<String, String> {
+        let doc = a.doc.parse().map_err(|e: uuid::Error| e.to_string())?;
+        match self.link().await?.ask(Req::Document { doc, from: a.from.unwrap_or(1) }).await.map_err(err)? {
             Resp::Text(t) => Ok(t),
             _ => Err("unexpected answer".into()),
         }

@@ -98,13 +98,46 @@ pub struct MsgMenu {
     pub op: SharedString,
 }
 gpui_kit::actions!(kojiro, [GoTab1, GoTab2, GoTab3, GoTab4, GoTab5, GoTab6, GoTab7, GoTab8, GoTabLast]);
-gpui_kit::actions!(kojiro, [NewChat, ToggleSidebar, ToggleTree, OpenSettings, CommandPalette, Attach, Retry, CopyLast, ForkChat, DeleteChat, ToggleImage, Quit, Search, CloseTab, NextTab, PrevTab, FilterSidebar, Screenshot, PasteAsFile, ImportChats, ExportAll, ExportChat, ExportJson, TogglePin, ToggleFullWidth, StopGeneration, ToggleContext, Dictate]);
+gpui_kit::actions!(kojiro, [NewChat, ToggleSidebar, ToggleTree, OpenSettings, CommandPalette, Attach, Retry, CopyLast, ForkChat, DeleteChat, ToggleImage, Quit, Search, CloseTab, NextTab, PrevTab, FilterSidebar, Screenshot, PasteAsFile, ImportChats, ExportAll, ExportChat, ExportJson, TogglePin, ToggleFullWidth, StopGeneration, ToggleContext, Dictate, ToggleComposer]);
 
 pub static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| tokio::runtime::Runtime::new().expect("tokio"));
 
 struct Row {
     msg: Msg,
     text: Entity<TextViewState>,
+    /// A reply whose tool calls came mid-text: its text in pieces, cut where they were issued
+    /// (`cuts`, byte offsets), so each group shows where it happened. Empty: one piece.
+    segs: Vec<Entity<TextViewState>>,
+    cuts: Vec<usize>,
+}
+
+/// Where a reply's text is cut for its steps: the offsets steps were issued at, inside the text
+/// (on character boundaries), in order.
+fn cuts_of(text: &str, steps: &[crate::store::Step]) -> Vec<usize> {
+    let mut v: Vec<usize> = steps.iter().map(|s| s.at).filter(|a| *a > 0 && *a < text.len()).map(|a| boundary(text, a)).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// `a`, or the character boundary just before it.
+fn boundary(text: &str, mut a: usize) -> usize {
+    while a > 0 && !text.is_char_boundary(a) {
+        a -= 1;
+    }
+    a
+}
+
+/// `text` cut at `cuts`: the pieces between them.
+fn pieces<'a>(text: &'a str, cuts: &[usize]) -> Vec<&'a str> {
+    let mut out = vec![];
+    let mut from = 0;
+    for &c in cuts {
+        out.push(&text[from..c]);
+        from = c;
+    }
+    out.push(&text[from..]);
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -136,6 +169,11 @@ struct CmdOut {
     cmd: String,
     text: Entity<TextViewState>,
     running: bool,
+    /// The output as it came, and its structure (`report::parse`) once it's done.
+    raw: String,
+    blocks: Vec<kojiro_commons::report::Block>,
+    /// Show the Markdown instead of the structured view.
+    show_raw: bool,
 }
 
 /// A step's highlighted input and output.
@@ -151,6 +189,11 @@ struct Live {
     steps: Vec<crate::store::Step>,
     plan: Vec<crate::store::PlanItem>,
     refs: Vec<crate::store::Ref>,
+    /// The text before the latest step, in finished pieces (cut where steps were issued), and
+    /// where the piece streaming into `text` starts.
+    frozen: Vec<Entity<TextViewState>>,
+    cuts: Vec<usize>,
+    seg_start: usize,
     started: std::time::Instant,
 }
 
@@ -274,6 +317,7 @@ enum Cmd {
     Tree,
     Files,
     Dictate,
+    ToggleComposer,
     Search,
     Import,
     ExportAll,
@@ -783,6 +827,15 @@ impl Kojiro {
         if let Some((k, code)) = block {
             self.open_preview(k, &code, cx);
         }
+        // `KOJIRO_OUTPUT=<file>`: that text as a finished command's output in the side pane.
+        if let Ok(path) = std::env::var("KOJIRO_OUTPUT")
+            && let Ok(raw) = std::fs::read_to_string(&path)
+        {
+            let view = cx.new(|cx| TextViewState::markdown(&raw, cx));
+            let blocks = kojiro_commons::report::parse(&raw);
+            self.cmd_out = Some(CmdOut { cmd: "/usage".into(), text: view, running: false, raw, blocks, show_raw: false });
+            self.open_side(SideTab::Output);
+        }
         // `KOJIRO_SIDE=tree`: show the conversation tree instead.
         if std::env::var("KOJIRO_SIDE").as_deref() == Ok("tree") {
             self.side_tab = Some(SideTab::Tree);
@@ -893,7 +946,11 @@ impl Kojiro {
         let thread = self.chat().map(Chat::thread).unwrap_or_default();
         self.rows = thread
             .into_iter()
-            .map(|msg| Row { text: cx.new(|cx| TextViewState::markdown(&tex(&msg.text), cx)), msg })
+            .map(|msg| {
+                let cuts = if msg.role == Role::Assistant { cuts_of(&msg.text, &msg.steps) } else { vec![] };
+                let segs = if cuts.is_empty() { vec![] } else { pieces(&msg.text, &cuts).into_iter().map(|p| cx.new(|cx| TextViewState::markdown(&tex(p), cx))).collect() };
+                Row { text: cx.new(|cx| TextViewState::markdown(&tex(&msg.text), cx)), msg, segs, cuts }
+            })
             .collect();
         let n = self.rows.len() + self.live.as_ref().is_some_and(|l| Some(l.chat) == self.cur) as usize;
         self.scroller.update(cx, |s, cx| { s.reset(n, cx); s.scroll_to_end(cx); });
@@ -906,6 +963,10 @@ impl Kojiro {
             return;
         }
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
+        // kojiro's own `/diff [path]`: the working folder's changes, highlighted, in the side pane.
+        if let Some(arg) = text.strip_prefix("/diff").filter(|r| r.is_empty() || r.starts_with(' ')) {
+            return self.show_diff(arg.trim(), cx);
+        }
         // Agent slash commands are control messages: their output goes to the side pane.
         if text.starts_with('/') && self.files.is_empty() && self.acp.is_some() {
             return self.run_command(text, cx);
@@ -944,8 +1005,14 @@ impl Kojiro {
 
     /// Shows a turn of `chat` streaming, starting from what it produced so far.
     fn start_live(&mut self, chat: Uuid, p: Partial, cx: &mut Context<Self>) {
-        let text = cx.new(|cx| TextViewState::markdown(&tex(&p.text), cx));
-        self.live = Some(Live { chat, text, buf: p.text, files: vec![], thought: p.thought, steps: p.steps, plan: p.plan, refs: p.refs, started: std::time::Instant::now() });
+        // Picked up mid-turn: the text so far in pieces where its steps were issued.
+        let cuts = cuts_of(&p.text, &p.steps);
+        let mut parts: Vec<String> = pieces(&p.text, &cuts).into_iter().map(String::from).collect();
+        let tail = parts.pop().unwrap_or_default();
+        let frozen = parts.iter().map(|x| cx.new(|cx| TextViewState::markdown(&tex(x), cx))).collect();
+        let seg_start = cuts.last().copied().unwrap_or(0);
+        let text = cx.new(|cx| TextViewState::markdown(&tex(&tail), cx));
+        self.live = Some(Live { chat, text, buf: p.text, files: vec![], thought: p.thought, steps: p.steps, plan: p.plan, refs: p.refs, frozen, cuts, seg_start, started: std::time::Instant::now() });
         self.scroller.update(cx, |s, cx| { s.append(1, cx); });
         cx.spawn(async move |this, cx| {
             // Re-render once a second so the "Thinking · Ns" timer advances during silent phases.
@@ -989,14 +1056,25 @@ impl Kojiro {
                 // Backslash delimiters can straddle chunks: re-normalise the buffer only when one may be involved.
                 let full = t.contains('\\') || live.buf.ends_with('\\');
                 live.buf.push_str(&t);
-                let buf = live.buf.clone();
+                let buf = live.buf[live.seg_start..].to_string();
                 live.text.update(cx, |s, cx| if full { s.set_text(&tex(&buf), cx) } else { s.push_str(&t, cx) });
                 let n = self.rows.len();
                 self.scroller.update(cx, |s, cx| { s.remeasure_items(n..n + 1, cx); });
             }
             Ev::File(f) => live.files.push(f),
             Ev::Thought(t) => live.thought.push_str(&t),
-            Ev::Step(s) => crate::store::Step::upsert(&mut live.steps, s),
+            Ev::Step(s) => {
+                // A new step after some text: that text is a finished piece; what follows streams
+                // into a new one, below the step.
+                let at = live.buf.len();
+                if !live.steps.iter().any(|x| x.id == s.id) && at > live.seg_start {
+                    let fresh = cx.new(|cx| TextViewState::markdown("", cx));
+                    live.frozen.push(std::mem::replace(&mut live.text, fresh));
+                    live.cuts.push(at);
+                    live.seg_start = at;
+                }
+                crate::store::Step::upsert_at(&mut live.steps, s, at)
+            }
             Ev::Plan(p) => live.plan = p,
             Ev::Refs(r) => live.refs = r,
             Ev::Done(r) => {
@@ -1019,6 +1097,17 @@ impl Kojiro {
 
     /// The mic: starts recording; pressed again, sends the clip to be transcribed and puts the
     /// text in the box (after what is typed).
+    /// Hides or shows the prompt bar (remembered); shown again, it takes the focus.
+    fn toggle_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut s = self.set.clone();
+        s.layout.hide_composer = !s.layout.hide_composer;
+        let shown = !s.layout.hide_composer;
+        self.settings_changed(s, cx);
+        if shown {
+            self.focus_composer(window, cx);
+        }
+    }
+
     /// Whether the mic records voice messages (the agent takes audio) rather than dictating.
     fn voice_messages(&self) -> bool {
         self.acp.is_some() && self.set.provider().is_some_and(|p| p.backend.is_acp()) && self.acp_state.audio
@@ -1088,7 +1177,8 @@ impl Kojiro {
 
     /// What an agent did for a reply: its plan, then its steps (an icon for the kind, the title,
     /// the status); a step opens to its input and output. Saved replies start folded to one line.
-    fn steps_view(&self, key: Uuid, steps: &[crate::store::Step], plan: &[crate::store::PlanItem], live: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// `row`: the message it belongs to (re-measured when a step opens); `key`: the group's own id.
+    fn steps_view(&self, row: Uuid, key: Uuid, steps: &[crate::store::Step], plan: &[crate::store::PlanItem], live: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.theme().clone();
         let open = live || self.open_steps.contains(&key);
         let failed = steps.iter().filter(|s| s.status == "failed").count();
@@ -1105,7 +1195,7 @@ impl Kojiro {
             _ => "gearshape",
         });
         let remeasure = move |v: &mut Self, cx: &mut Context<Self>| {
-            if let Some(ix) = v.rows.iter().position(|r| r.msg.id == key) {
+            if let Some(ix) = v.rows.iter().position(|r| r.msg.id == row) {
                 v.scroller.update(cx, |s, cx| s.remeasure_items(ix..ix + 1, cx));
             }
             cx.notify();
@@ -1272,8 +1362,36 @@ impl Kojiro {
         let chat = self.cur.unwrap_or_else(Uuid::new_v4);
         tell(Req::Command { chat, text: text.clone() });
         let view = cx.new(|cx| TextViewState::markdown("", cx));
-        self.cmd_out = Some(CmdOut { cmd: text, text: view, running: true });
+        self.cmd_out = Some(CmdOut { cmd: text, text: view, running: true, raw: String::new(), blocks: vec![], show_raw: false });
         self.preview.html = None; // the command panel takes the side pane
+        self.open_side(SideTab::Output);
+        if self.form == form::Form::Phone {
+            self.screen = form::Screen::Side;
+        }
+        cx.notify();
+    }
+
+    /// `/diff`: git's view of the chat's working folder (else the agent's, else `arg`).
+    fn show_diff(&mut self, arg: &str, cx: &mut Context<Self>) {
+        let dir = if !arg.is_empty() {
+            Some(std::path::PathBuf::from(arg))
+        } else {
+            self.chat().and_then(|c| c.cwd.clone()).map(std::path::PathBuf::from).or_else(|| {
+                self.set.provider().and_then(|p| match &p.backend {
+                    crate::store::Backend::Acp { cwd, sandbox, .. } => Some(crate::acp::work_dir(&p.name, cwd.as_deref(), *sandbox)),
+                    _ => None,
+                })
+            })
+        };
+        let md = match dir.map(|d| kojiro_commons::git::diff(&d)) {
+            Some(Ok(md)) => md,
+            Some(Err(e)) => format!("**Error:** {e:#}"),
+            None => "No working folder: set one from the chat menu (Working folder…), or `/diff <path>`.".into(),
+        };
+        let view = cx.new(|cx| TextViewState::markdown(&md, cx));
+        // Not parsed into blocks: a diff reads best as the highlighted code it is.
+        self.cmd_out = Some(CmdOut { cmd: "/diff".into(), text: view, running: false, raw: md, blocks: vec![], show_raw: false });
+        self.preview.html = None;
         self.open_side(SideTab::Output);
         if self.form == form::Form::Phone {
             self.screen = form::Screen::Side;
@@ -1285,13 +1403,18 @@ impl Kojiro {
     fn on_output(&mut self, ev: Ev, cx: &mut Context<Self>) {
         let Some(c) = &mut self.cmd_out else { return };
         match ev {
-            Ev::Delta(d) => c.text.update(cx, |s, cx| s.push_str(&d, cx)),
+            Ev::Delta(d) => {
+                c.raw.push_str(&d);
+                c.text.update(cx, |s, cx| s.push_str(&d, cx));
+            }
             Ev::Step(s) if matches!(s.status.as_str(), "completed" | "failed") => c.text.update(cx, |t, cx| t.push_str(&format!("\n`{} {}`\n", if s.status == "failed" { "✗" } else { "✓" }, s.title), cx)),
             Ev::Done(r) => {
                 if let Err(e) = r {
                     c.text.update(cx, |s, cx| s.push_str(&format!("\n\n**Error:** {e:#}"), cx));
                 }
                 c.running = false;
+                c.blocks = kojiro_commons::report::parse(&c.raw);
+                cx.notify();
             }
             _ => {}
         }
@@ -1400,10 +1523,16 @@ impl Kojiro {
                         .child(div().font_family(t.mono_font_family.clone()).text_color(t.colors.primary).child(c.cmd.clone()))
                         .child(div().flex_1())
                         .when(c.running, |d| d.child(ShimmerText::new("running…").id("cmd-run").highlight_color(t.colors.primary)))
+                        .when(!c.running && !c.blocks.is_empty(), |d| d.child(Button::new("cmd-raw").ghost().small().label(if c.show_raw { "Structured" } else { "Raw" })
+                            .on_click(cx.listener(|v, _, _, cx| { if let Some(c) = v.cmd_out.as_mut() { c.show_raw = !c.show_raw; } cx.notify() }))))
                         .child(Button::new("cmd-close").ghost().with_size(px(22.)).icon(sf("xmark")).on_click(cx.listener(|v, _, _, cx| { v.cmd_out = None; v.close_side(cx) }))),
                 )
                 .child(div().id("cmd-body").flex_1().min_h_0().overflow_y_scroll().p_3().border_t_1().border_color(t.colors.border)
-                    .text_size(px(13.)).child(TextView::new(&c.text).selectable(true)))
+                    .text_size(px(13.)).child(if c.running || c.blocks.is_empty() || c.show_raw {
+                        TextView::new(&c.text).selectable(true).into_any_element()
+                    } else {
+                        report_view(&c.blocks, cx)
+                    }))
                 .into_any_element(),
         )
     }
@@ -1519,6 +1648,7 @@ impl Kojiro {
                 }
             }
             Cmd::Dictate => return self.toggle_dictation(window, cx),
+            Cmd::ToggleComposer => return self.toggle_composer(window, cx),
             Cmd::Search => return self.open_search(window, cx),
             Cmd::Image => self.image = !self.image,
             Cmd::Attach => self.attach(cx),
@@ -1592,6 +1722,7 @@ impl Kojiro {
             ("Toggle right panel".into(), x(sf("sidebar.right")), "⇧⌘T", Cmd::Tree),
             ("Files: knowledge folders, and what gets read".into(), x(sf("books.vertical")), "", Cmd::Files),
             ("Dictate".into(), x(sf("mic")), "⌥⌘D", Cmd::Dictate),
+            (if self.set.layout.hide_composer { "Show prompt bar" } else { "Hide prompt bar" }.into(), x(sf("text.cursor")), "⌥⌘P", Cmd::ToggleComposer),
             ("Search chats".into(), i(sf("magnifyingglass")), "⇧⌘F", Cmd::Search),
             ("Attach files".into(), x(sf("paperclip")), "⌘O", Cmd::Attach),
             ("Attach screenshot".into(), x(sf("photo")), "", Cmd::Screenshot),
@@ -1722,7 +1853,19 @@ impl Kojiro {
             let open = self.show_thought;
             // Tail of the reasoning so the block stays cheap to lay out while it grows.
             let tail: String = { let n = l.thought.chars().count(); l.thought.chars().skip(n.saturating_sub(1200)).collect() };
-            let steps = (!l.steps.is_empty() || !l.plan.is_empty()).then(|| self.steps_view(l.chat, &l.steps, &l.plan, true, cx));
+            // Steps where they were issued: before any text, then after each finished piece.
+            let group = |at: usize| -> Vec<crate::store::Step> { l.steps.iter().filter(|s| s.at == at).cloned().collect() };
+            let pre = group(0);
+            let steps = (!pre.is_empty() || !l.plan.is_empty()).then(|| self.steps_view(l.chat, l.chat, &pre, &l.plan, true, cx));
+            let mid: Vec<AnyElement> = l.frozen.iter().zip(&l.cuts).enumerate().flat_map(|(k, (seg, &cut))| {
+                let g = group(cut);
+                let mut v = vec![prose(TextView::new(seg)).into_any_element()];
+                if !g.is_empty() {
+                    v.push(self.steps_view(l.chat, Uuid::new_v5(&l.chat, &k.to_le_bytes()), &g, &[], true, cx));
+                }
+                v
+            }).collect();
+            let tail_empty = l.buf.len() <= l.seg_start;
             return v_flex()
                 .py_3()
                 .gap_2()
@@ -1742,7 +1885,8 @@ impl Kojiro {
                 ))
                 .children((!l.refs.is_empty()).then(|| refs_view(l.chat, &l.refs, cx)))
                 .children(steps)
-                .when(!l.buf.is_empty(), |d| d.child(prose(TextView::new(&l.text).stream_fade(true))))
+                .children(mid)
+                .when(!tail_empty, |d| d.child(prose(TextView::new(&l.text).stream_fade(true))))
                 .into_any_element();
         };
         let m = &row.msg;
@@ -1831,16 +1975,35 @@ impl Kojiro {
                         .text_color(theme.colors.muted_foreground).child(m.thought.clone()),
                 ))
         });
-        let steps = (!user && (!m.steps.is_empty() || !m.plan.is_empty())).then(|| self.steps_view(id, &m.steps, &m.plan, false, cx));
+        // Steps where they were issued: those before the text (and the plan) on top, the others
+        // between the pieces of text they came between, the last ones after it.
+        let len = m.text.len();
+        let placed = !user && m.steps.iter().any(|s| s.at > 0);
+        let pre: Vec<crate::store::Step> = if placed { m.steps.iter().filter(|s| s.at == 0).cloned().collect() } else { m.steps.clone() };
+        let steps = (!user && (!pre.is_empty() || !m.plan.is_empty())).then(|| self.steps_view(id, id, &pre, &m.plan, false, cx));
+        let after: Vec<crate::store::Step> = if placed { m.steps.iter().filter(|s| s.at >= len).cloned().collect() } else { vec![] };
+        let after = (!after.is_empty()).then(|| self.steps_view(id, Uuid::new_v5(&id, b"after"), &after, &[], false, cx));
         let refs = (!user && !m.refs.is_empty()).then(|| refs_view(id, &m.refs, cx));
-        let files = (!m.files.is_empty()).then(|| files_view(SharedString::from(format!("files-{id}")), &m.files, None, cx));
         let body = if user {
             div().max_w(relative(0.85)).line_height(relative(f.line_height)).when(self.set.layout.bubbles, |d| d.px_4().py_2p5().rounded_2xl().bg(theme.colors.muted)).text_size(px(f.size))
                 .child(TextView::new(&row.text).selectable(true).plugin(math::Inline).plugin(math::Block).on_link_click(doc::on_link(me.clone())))
                 .into_any_element()
-        } else {
+        } else if row.segs.is_empty() {
             prose(TextView::new(&row.text)).into_any_element()
+        } else {
+            let mut parts = vec![];
+            for (k, seg) in row.segs.iter().enumerate() {
+                parts.push(prose(TextView::new(seg)).into_any_element());
+                if let Some(&cut) = row.cuts.get(k) {
+                    let g: Vec<crate::store::Step> = m.steps.iter().filter(|s| s.at > 0 && s.at < len && boundary(&m.text, s.at) == cut).cloned().collect();
+                    if !g.is_empty() {
+                        parts.push(self.steps_view(id, Uuid::new_v5(&id, &k.to_le_bytes()), &g, &[], false, cx));
+                    }
+                }
+            }
+            v_flex().gap_1().children(parts).into_any_element()
         };
+        let files = (!m.files.is_empty()).then(|| files_view(SharedString::from(format!("files-{id}")), &m.files, None, cx));
         let el = v_flex()
             .id(SharedString::from(format!("msg-{id}")))
             .group("msg")
@@ -1857,6 +2020,7 @@ impl Kojiro {
             .children(refs)
             .children(steps)
             .child(body)
+            .children(after)
             .children(files)
             .children(switcher)
             .child(toolbar)
@@ -2173,6 +2337,7 @@ impl Render for Kojiro {
             .on_action(cx.listener(|v, a: &sidebar::ChatMenu, w, cx| v.on_chat_menu(a, w, cx)))
             .on_action(cx.listener(|v, a: &files::FileMenu, w, cx| v.on_file_menu(a, w, cx)))
             .on_action(cx.listener(|v, _: &Dictate, w, cx| v.toggle_dictation(w, cx)))
+            .on_action(cx.listener(|v, _: &ToggleComposer, w, cx| v.toggle_composer(w, cx)))
             .on_action(cx.listener(|v, a: &MsgMenu, w, cx| v.on_msg_menu(a, w, cx)))
             .bg(theme.colors.background)
             .text_color(theme.colors.foreground)
@@ -2252,7 +2417,7 @@ impl Render for Kojiro {
                             .jump_button(false)
                             // Phone: the composer floats over the thread; keep the tail clear of it.
                             // The composer floats over the thread; keep the tail clear of it.
-                            .with_list_style(StyleRefinement::default().pb(px(if phone { 150. } else { 140. })))
+                            .with_list_style(StyleRefinement::default().pb(px(if self.set.layout.hide_composer { 24. } else if phone { 150. } else { 140. })))
                             .size_full(),
                         )
                         .into_any_element()
@@ -2260,7 +2425,14 @@ impl Render for Kojiro {
                     // Floating card: the thread scrolls underneath it (no scrim).
                     .relative()
                     .child(artifact::viewport())
-                    .child(div().absolute().left_0().right_0().bottom_0().child(artifact::floor()).child(self.composer(window, cx)))
+                    .when(!self.set.layout.hide_composer, |d| d.child(div().absolute().left_0().right_0().bottom_0().child(artifact::floor()).child(self.composer(window, cx))))
+                    // Hidden prompt bar: a quiet way back.
+                    .when(self.set.layout.hide_composer, |d| d.child(
+                        div().absolute().right(px(14.)).bottom(px(10.)).child(
+                            Button::new("show-composer").ghost().small().icon(sf("text.cursor")).label("Prompt ⌥⌘P")
+                                .on_click(cx.listener(|v, _, w, cx| v.toggle_composer(w, cx))),
+                        ),
+                    ))
                 };
                 // Right panel: the picked view, else preview › command output › found › tree. A
                 // segmented switcher appears when more than one view is available.
@@ -2470,6 +2642,7 @@ pub fn launch(app: Application) {
         cx.bind_keys([
             KeyBinding::new(key("cmd-shift-l"), CommandPalette, None),
             KeyBinding::new(key("cmd-alt-d"), Dictate, None),
+            KeyBinding::new(key("cmd-alt-p"), ToggleComposer, None),
             KeyBinding::new(key("cmd-l"), ToggleSidebar, None),
             KeyBinding::new(key("cmd-n"), NewChat, None),
             KeyBinding::new(key("cmd-shift-t"), ToggleTree, None),
@@ -2571,4 +2744,76 @@ fn refs_view(key: Uuid, refs: &[crate::store::Ref], cx: &mut Context<Kojiro>) ->
                 }))
         }))
         .into_any_element()
+}
+
+/// A command's output, structured (`report::parse`): titles, key/value rows, real bars for shares
+/// and ratios, compact tables. Dense and high-contrast, like an IDE's panels.
+fn report_view(blocks: &[kojiro_commons::report::Block], cx: &mut Context<Kojiro>) -> AnyElement {
+    use kojiro_commons::report::Block;
+    let t = cx.theme().clone();
+    let mono = t.mono_font_family.clone();
+    let bar = |pct: f64| {
+        let hot = if pct >= 80. { t.colors.danger } else if pct >= 60. { t.colors.warning } else { t.colors.primary };
+        div().h(px(5.)).w_full().rounded_full().bg(t.colors.muted).overflow_hidden().child(div().h_full().w(relative((pct / 100.).clamp(0., 1.) as f32)).bg(hot))
+    };
+    v_flex()
+        .gap_1()
+        .children(blocks.iter().map(|b| match b {
+            Block::Title { level, text, detail } => h_flex()
+                .pt(px(if *level <= 2 { 6. } else { 4. }))
+                .gap_2()
+                .items_baseline()
+                .child(div().text_size(px(match level { 1 | 2 => 14.5, 3 => 13., _ => 12.5 })).font_weight(if *level <= 3 { FontWeight::BOLD } else { FontWeight::SEMIBOLD }).text_color(t.colors.foreground).child(text.clone()))
+                .when(!detail.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(t.colors.muted_foreground).child(detail.clone())))
+                .into_any_element(),
+            Block::Note(n) => div().text_size(px(11.5)).italic().text_color(t.colors.muted_foreground).child(n.clone()).into_any_element(),
+            Block::Rule => div().my_1().h(px(1.)).w_full().bg(t.colors.border).into_any_element(),
+            Block::Field { key, value, pct } => v_flex()
+                .gap_0p5()
+                .child(h_flex().gap_2().text_size(px(12.5))
+                    .child(div().w(px(120.)).flex_none().text_color(t.colors.muted_foreground).truncate().child(key.clone()))
+                    .child(div().flex_1().min_w_0().font_family(mono.clone()).text_color(t.colors.foreground).child(value.clone())))
+                .when_some(*pct, |d, p| d.child(div().pl(px(128.)).child(bar(p))))
+                .into_any_element(),
+            Block::Bar { label, pct, detail } => v_flex()
+                .gap_0p5()
+                .child(h_flex().gap_2().text_size(px(12.))
+                    .child(div().flex_1().min_w_0().truncate().text_color(t.colors.foreground).child(label.clone()))
+                    .when(!detail.is_empty(), |d| d.child(div().flex_none().font_family(mono.clone()).text_color(t.colors.muted_foreground).child(detail.clone())))
+                    .child(div().w(px(48.)).flex_none().text_right().font_family(mono.clone()).text_color(t.colors.foreground).child(format!("{pct:.1}%").replace(".0%", "%"))))
+                .child(bar(*pct))
+                .into_any_element(),
+            Block::Table { head, rows } => v_flex()
+                .my_0p5()
+                .rounded_md()
+                .border_1()
+                .border_color(t.colors.border)
+                .overflow_hidden()
+                .text_size(px(12.))
+                .child(h_flex().px_2().py_1().gap_2().bg(t.colors.muted).text_color(t.colors.muted_foreground)
+                    .children(head.iter().map(|h| div().flex_1().min_w_0().truncate().child(h.clone()))))
+                .children(rows.iter().map(|r| h_flex().px_2().py(px(3.)).gap_2().border_t_1().border_color(t.colors.border)
+                    .children(r.iter().map(|c| div().flex_1().min_w_0().truncate().font_family(mono.clone()).child(c.clone())))))
+                .into_any_element(),
+            Block::Text(s) => div().text_size(px(12.5)).text_color(t.colors.foreground.opacity(0.85)).child(s.clone()).into_any_element(),
+        }))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod step_place_tests {
+    use super::{cuts_of, pieces};
+    use crate::store::Step;
+
+    #[test]
+    fn replies_cut_where_steps_were_issued() {
+        let text = "Let me look. Found it: the bug is here. Fixed.";
+        let step = |id: &str, at: usize| Step { id: id.into(), at, ..Default::default() };
+        let steps = [step("a", 0), step("b", 12), step("c", 12), step("d", 39), step("e", text.len())];
+        let cuts = cuts_of(text, &steps);
+        assert_eq!(cuts, vec![12, 39]);
+        assert_eq!(pieces(text, &cuts), vec!["Let me look.", " Found it: the bug is here.", " Fixed."]);
+        // An offset inside a character moves back to its start.
+        assert_eq!(cuts_of("aé b", &[step("x", 2)]), vec![1]);
+    }
 }

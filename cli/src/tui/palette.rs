@@ -15,6 +15,8 @@ pub(super) enum Action {
     /// Mouse targets: a chat list row, a search hit, a found session (indices into their lists),
     /// a pane, a palette row, and outside the palette.
     Row(usize),
+    /// A section's header in the chat list (its fold key): fold or unfold it.
+    Section(String),
     Hit(usize),
     Found(usize),
     Focus(Focus),
@@ -139,7 +141,7 @@ impl App {
             e("Write a message", "i", Action::Write),
             e("Search", "2", Action::Tab(Tab::Search)),
             e(if self.full { "Show the chat list" } else { "Hide the chat list" }, "/chats", Action::Full),
-            e(if self.thoughts { "Hide reasoning" } else { "Show reasoning" }, "t", Action::Thoughts),
+            e(if self.thoughts { "Compact reasoning and tool calls" } else { "Reasoning and tool calls in full" }, "⌘O", Action::Thoughts),
             e("Filter chats", "/", Action::Filter),
             e("Rename chat", "r", Action::Rename),
             e("Move to folder", "m", Action::Move),
@@ -315,6 +317,13 @@ impl App {
             Action::Tab(t) => self.tab = t,
             Action::Open(id) => {
                 self.filter.clear();
+                // A chat in a folded section: unfold it, so the list shows what's open.
+                if let Some(ci) = self.chats.iter().position(|c| c.id == id) {
+                    let key = self.section(ci).2;
+                    if self.folded.contains(&key) {
+                        self.fold(key);
+                    }
+                }
                 self.sel = self.visible().iter().position(|&i| self.chats[i].id == id).unwrap_or(0);
                 self.open_selected();
             }
@@ -322,6 +331,7 @@ impl App {
                 self.sel = i;
                 self.open_selected();
             }
+            Action::Section(key) => self.fold(key),
             Action::Hit(i) if i == self.hsel => self.open_hit(),
             Action::Hit(i) => self.pick(i),
             Action::Found(i) => self.fsel = i,

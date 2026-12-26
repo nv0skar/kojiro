@@ -39,6 +39,18 @@ impl Source {
     }
 }
 
+/// The harness a chat was imported from, by its session file: Claude Code, octomind (None for
+/// Markdown imports and kojiro's own chats).
+pub fn harness_of(source: &str) -> Option<&'static str> {
+    if source.contains("/.claude/projects/") {
+        Some(Source::ClaudeCode.name())
+    } else if source.contains("/octomind/") {
+        Some(Source::Octomind.name())
+    } else {
+        None
+    }
+}
+
 fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_default()
 }
@@ -202,10 +214,14 @@ impl ClaudeSession {
                         input: Step::cut(&input["command"].as_str().map(String::from).unwrap_or_else(|| serde_json::to_string_pretty(input).unwrap_or_default()), Step::INPUT),
                         output: String::new(),
                         path: input["file_path"].as_str().or(input["path"].as_str()).unwrap_or_default().into(),
+                        at: 0,
                     };
                     // The reply it belongs to, when it already has a message (its parent chain).
                     match parent.and_then(|p| self.chat.msgs.iter_mut().find(|m| m.id == p && m.role == Role::Assistant)) {
-                        Some(m) => Step::upsert(&mut m.steps, step),
+                        Some(m) => {
+                            let at = m.text.len();
+                            Step::upsert_at(&mut m.steps, step, at)
+                        }
                         None => self.pending.push(step),
                     }
                 }
@@ -239,7 +255,6 @@ impl ClaudeSession {
         chat.title = first.text.lines().next().unwrap_or_default().chars().take(60).collect();
         chat.head = chat.msgs.last().map(|m| m.id);
         chat.updated = self.last;
-        chat.folder = Some(Source::ClaudeCode.name().into());
         chat.source = Some(self.path.clone());
         (chat.msgs.len() >= 2).then(|| (chat, self.map.clone()))
     }
@@ -321,7 +336,6 @@ fn octomind_session(path: &PathBuf) -> Option<Chat> {
     let first = chat.msgs.iter().find(|m| m.role == Role::User)?;
     chat.title = first.text.lines().next().unwrap_or_default().chars().take(60).collect();
     chat.updated = last;
-    chat.folder = Some(Source::Octomind.name().into());
     chat.source = Some(path.to_string_lossy().into_owned());
     (chat.msgs.len() >= 2).then_some(chat)
 }
