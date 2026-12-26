@@ -23,6 +23,7 @@ A single process, the **kernel**, owns the database. It runs turns (a reply fini
 
 ## Where to go next
 
+- [Design](./design): what this architecture buys and what it costs, against web clients, Claude Code alone and self-hosted servers.
 - [Installation](./installation): the app, the CLI, and starting the kernel at login.
 - [First steps](./first-steps): a provider, a first chat, your documents.
-- The [reference](../reference/kernel) covers every part in depth.
+- The [reference](../reference/kernel) covers every part in depth; [Troubleshooting](../reference/troubleshooting) answers the common problems.

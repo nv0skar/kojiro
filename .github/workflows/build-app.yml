@@ -1,0 +1,86 @@
+# The app's bundles, built during cargo-dist's release (`local-artifacts-jobs` in
+# dist-workspace.toml) beside its CLI archives: uploaded as `artifacts-*`, which dist's host job
+# puts into the release with everything else. Unsigned.
+#
+# - macOS (Apple silicon): Kojiro.app, as a .dmg and zipped (`cargo xtask bundle`);
+# - Linux (x86-64): a .deb and an AppImage (`cargo xtask bundle`);
+# - iOS: Kojiro.ipa (`cargo xtask ios`), to sign and sideload.
+name: Build app
+
+on:
+    workflow_call:
+        inputs:
+            plan:
+                required: true
+                type: string
+
+jobs:
+    bundle:
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - runner: macos-15
+                      target: aarch64-apple-darwin
+                    - runner: ubuntu-22.04
+                      target: x86_64-unknown-linux-gnu
+                    - runner: macos-15
+                      target: aarch64-apple-ios
+        runs-on: ${{ matrix.runner }}
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  targets: ${{ matrix.target }}
+
+            - name: Install system libraries
+              if: runner.os == 'Linux'
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y --no-install-recommends \
+                      pkg-config clang libasound2-dev libfontconfig-dev libfreetype-dev \
+                      libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev \
+                      libvulkan-dev libssl-dev libdbus-1-dev libfuse2 \
+                      libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
+
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  key: ${{ matrix.target }}
+                  workspaces: |
+                      .
+                      mobile
+
+            - name: Bundle the app
+              if: matrix.target != 'aarch64-apple-ios'
+              run: cargo xtask bundle
+
+            - name: Build the iOS app
+              if: matrix.target == 'aarch64-apple-ios'
+              run: |
+                  cargo xtask mobile-deps
+                  cargo xtask ios
+
+            # One name scheme with dist's archives: kojiro-app-<target>.<format>, each with a .sha256.
+            - name: Collect
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  shopt -s nullglob
+                  mkdir out
+                  name=kojiro-app-${{ matrix.target }}
+                  for f in target/dist/*.dmg; do cp "$f" "out/$name.dmg"; done
+                  for f in target/dist/*.deb; do cp "$f" "out/$name.deb"; done
+                  for f in target/dist/*.AppImage; do cp "$f" "out/$name.AppImage"; done
+                  [ -d target/dist/Kojiro.app ] && ditto -c -k --keepParent target/dist/Kojiro.app "out/$name.app.zip"
+                  [ -f target/ios/Kojiro.ipa ] && cp target/ios/Kojiro.ipa "out/$name.ipa"
+                  cd out
+                  files=(*)
+                  (( ${#files[@]} )) || { echo "nothing was bundled"; exit 1; }
+                  for f in "${files[@]}"; do shasum -a 256 "$f" > "$f.sha256"; done
+                  ls -la
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: artifacts-app-${{ matrix.target }}
+                  path: out/*

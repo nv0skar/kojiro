@@ -16,13 +16,15 @@ cargo install --git https://github.com/nv0skar/kojiro kojiro-cli
 
 ## The app
 
-Releases ship the app as the `kojiro_gui` binary, for the same platforms, with its own installer:
+Each [release](https://github.com/nv0skar/kojiro/releases/latest) has the app, unsigned. The macOS and Linux bundles also ship `kojiro`.
 
-```sh
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/nv0skar/kojiro/releases/latest/download/kojiro-installer.sh | sh
-```
+| Platform | Download |
+|---|---|
+| macOS (Apple silicon) | `kojiro-app-aarch64-apple-darwin.dmg` (or `.app.zip`): drag Kojiro to Applications; the first launch needs *Open Anyway* in System Settings › Privacy & Security |
+| Linux (x86-64) | `kojiro-app-x86_64-unknown-linux-gnu.deb` or `.AppImage` |
+| iOS | `kojiro-app-aarch64-apple-ios.ipa`: sign and install it yourself (Xcode, AltStore, Sideloadly) |
 
-For a `Kojiro.app` with its icon in the Dock, package it from source with the workspace's own tool:
+To build it from source, use the workspace's own tool:
 
 ```sh
 cargo xtask bundle --install    # Kojiro.app + .dmg (macOS), installed to /Applications
