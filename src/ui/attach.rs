@@ -89,9 +89,32 @@ async fn capture(to: &std::path::Path) -> anyhow::Result<bool> {
 async fn capture(to: &std::path::Path) -> anyhow::Result<bool> {
     use ashpd::desktop::screenshot::Screenshot;
     let shot = Screenshot::request().interactive(true).modal(true).send().await?.response()?;
-    let from = shot.uri().to_file_path().map_err(|_| anyhow::anyhow!("the portal returned a non-file URI"))?;
-    std::fs::copy(from, to)?;
+    // ashpd's `Uri` is a string: a `file://` URI, percent-encoded (`%20` for a space).
+    let uri = shot.uri().as_str();
+    let path = uri.strip_prefix("file://").ok_or_else(|| anyhow::anyhow!("the portal returned a non-file URI: {uri}"))?;
+    std::fs::copy(percent_decoded(path), to)?;
     Ok(true)
+}
+
+/// `%XX` escapes decoded (a portal's file URI to a path).
+#[cfg(target_os = "linux")]
+fn percent_decoded(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match (b[i], b.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok())) {
+            (b'%', Some(v)) => {
+                out.push(v);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
