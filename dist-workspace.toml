@@ -16,6 +16,9 @@ install-path = "CARGO_HOME"
 pr-run-mode = "upload"
 # One Rust cache, from setup_build.yml (as waveless): not dist's own on top of it.
 cache-builds = false
+# The app (Kojiro.app / .dmg, .deb, AppImage) is bundled by `cargo xtask bundle`, not cargo-dist:
+# this job builds it and adds it to the release once it's published.
+post-announce-jobs = ["./release-app"]
 # Build only what is released (the CLI): the whole workspace would build the app too, and its Linux
 # libraries (GTK, WebKit) on every release runner.
 precise-builds = true
