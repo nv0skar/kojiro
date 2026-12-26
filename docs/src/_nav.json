@@ -1,0 +1,32 @@
+[
+    {
+        "text": "Guide",
+        "link": "/guide/start/introduction",
+        "activeMatch": "/guide/"
+    },
+    {
+        "text": "Latest release",
+        "link": "https://github.com/nv0skar/kojiro/releases/latest"
+    },
+    {
+        "text": "API reference",
+        "items": [
+            {
+                "text": "kojiro_commons",
+                "link": "/auto_api/kojiro_commons/index.html"
+            },
+            {
+                "text": "kojiro_app",
+                "link": "/auto_api/kojiro_app/index.html"
+            },
+            {
+                "text": "kojiro (CLI)",
+                "link": "/auto_api/kojiro/index.html"
+            }
+        ]
+    },
+    {
+        "text": "Oscar AG",
+        "link": "https://nv0skar.eu.org"
+    }
+]

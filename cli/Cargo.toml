@@ -3,6 +3,8 @@ name = "kojiro-cli"
 version = "0.1.0"
 edition = "2024"
 description = "kojiro on the command line: the kernel, the TUI, chat, manage chats, bridge ACP agents over WebSocket"
+homepage.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "kojiro"

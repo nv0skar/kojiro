@@ -1,3 +1,3 @@
 fn main() -> anyhow::Result<()> {
-    kojiro::run()
+    kojiro_app::run()
 }

@@ -1,2 +1,4 @@
 [alias]
+test-all = "test --workspace -- --nocapture"
+doc-all = "doc --workspace --no-deps --document-private-items --exclude xtask"
 xtask = "run --quiet --package xtask --"

@@ -1,0 +1,13 @@
+[
+    "kernel",
+    "providers",
+    "conversations",
+    "knowledge",
+    "memory",
+    "claude-code",
+    "mcp",
+    "tui",
+    "cli",
+    "terminal",
+    "settings"
+]

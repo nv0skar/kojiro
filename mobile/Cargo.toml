@@ -23,7 +23,7 @@ name = "kojiro-mobile"
 path = "src/main.rs"
 
 [dependencies]
-kojiro = { path = "..", default-features = false }
+kojiro_app = { path = "..", package = "kojiro", default-features = false }
 kojiro-commons = { path = "../commons", default-features = false }
 gpui-kit = "0.13.0"
 gpui-pre-mobile = { path = "../target/gpui-pre-mobile" }

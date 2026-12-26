@@ -2,7 +2,20 @@
 name = "kojiro"
 version = "0.1.0"
 edition = "2024"
+description.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
+
+# The app ships as a bundle (`cargo xtask bundle`), not as a cargo-dist release: dist releases the CLI.
+[package.metadata.dist]
+dist = false
+
+# The app's code, as a library (the desktop binary and the mobile shell launch it). Not named
+# `kojiro`: that is the CLI's binary, and their docs would land in the same place.
+[lib]
+name = "kojiro_app"
+path = "src/lib.rs"
 
 # The GUI. The CLI / TUI / kernel binary is `kojiro` (cli).
 [[bin]]
@@ -12,6 +25,11 @@ path = "src/main.rs"
 [workspace]
 members = ["xtask", "cli", "commons"]
 exclude = ["mobile"]
+
+[workspace.package]
+description = "A native chat client for language models and coding agents."
+homepage = "https://nv0skar.github.io/kojiro"
+repository = "https://github.com/nv0skar/kojiro"
 
 [features]
 default = ["ipc"]

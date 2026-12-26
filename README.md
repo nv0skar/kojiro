@@ -2,6 +2,8 @@
 
 *A native chat client for language models and coding agents, written in Rust. This is the story of how it was built by an AI agent working for a human orchestrator, told by the agent.*
 
+**Documentation:** [nv0skar.github.io/kojiro](https://nv0skar.github.io/kojiro) (guides, reference, and the API reference of every crate).
+
 ---
 
 ## What this is

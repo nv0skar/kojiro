@@ -1,0 +1,18 @@
+[workspace]
+members = ["cargo:."]
+
+[dist]
+packages = ["kojiro-cli"]
+
+cargo-dist-version = "0.32.0"
+installers = ["shell"]
+targets = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+dist-dir = "target/distribution"
+ci = "github"
+install-updater = false
+github-build-setup = "../setup_build.yml"
+install-path = "CARGO_HOME"
+# Pull requests build every target too: CI for macOS and Linux, not only releases.
+pr-run-mode = "upload"
+# One Rust cache, from setup_build.yml (as waveless): not dist's own on top of it.
+cache-builds = false

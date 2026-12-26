@@ -1,6 +1,6 @@
 //! iOS / Android entry points, in Rust only (no Swift, Objective-C, Java or Xcode/Gradle
 //! projects). Both hand a mobile gpui platform (`gpui-pre-mobile`, fetched by `cargo xtask
-//! mobile-deps`) to the shared `kojiro::launch`, so the app is the same code as on desktop; the form factor follows the screen.
+//! mobile-deps`) to the shared `kojiro_app::launch`, so the app is the same code as on desktop; the form factor follows the screen.
 //!
 //! Status: written against gpui-pre-mobile's documented entry contract but **not compiled** for
 //! these targets on the development machine (no iOS/Android Rust targets installed).
@@ -19,7 +19,7 @@ fn android_main(app: android_activity::AndroidApp) {
     jni::init_platform(&app);
     let platform = jni::shared_platform().expect("android platform");
     // `run` registers the launch callback; the event loop below drives it.
-    kojiro::launch(gpui_kit::Application::with_platform(Rc::new(platform)));
+    kojiro_app::launch(gpui_kit::Application::with_platform(Rc::new(platform)));
     jni::run_event_loop(&app);
 }
 
@@ -41,7 +41,7 @@ pub fn ios_main() -> ! {
             #[unsafe(method(application:didFinishLaunchingWithOptions:))]
             fn did_finish(&self, _app: &UIApplication, _opts: *mut NSObject) -> bool {
                 let state = ffi::gpui_ios_initialize();
-                kojiro::launch(gpui_kit::Application::with_platform(gpui_mobile::current_platform(false)));
+                kojiro_app::launch(gpui_kit::Application::with_platform(gpui_mobile::current_platform(false)));
                 ffi::gpui_ios_did_finish_launching(state);
                 true
             }
