@@ -16,7 +16,13 @@ cargo install --git https://github.com/nv0skar/kojiro kojiro-cli
 
 ## The app
 
-The app is built and packaged with the workspace's own tool:
+Releases ship the app as the `kojiro_gui` binary, for the same platforms, with its own installer:
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/nv0skar/kojiro/releases/latest/download/kojiro-installer.sh | sh
+```
+
+For a `Kojiro.app` with its icon in the Dock, package it from source with the workspace's own tool:
 
 ```sh
 cargo xtask bundle --install    # Kojiro.app + .dmg (macOS), installed to /Applications

@@ -298,12 +298,3 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
-
-  custom-release-app:
-    needs:
-      - plan
-      - announce
-    uses: ./.github/workflows/release-app.yml
-    with:
-      plan: ${{ needs.plan.outputs.val }}
-    secrets: inherit
