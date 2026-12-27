@@ -271,10 +271,18 @@ pub struct Kojiro {
     /// Form factor (desktop / tablet / phone) and, on phones, the screen on top of the stack.
     form: form::Form,
     screen: form::Screen,
-    /// Phone: the chat list drawer, 0 closed … 1 open (between while a swipe drags it), and how
-    /// many times it opened (keys its slide-in animation).
+    /// Phone: the chat list drawer, 0 closed … 1 open (between while a swipe drags it); where it
+    /// was last drawn; and the settle toward `drawer` in progress (from where, since when).
     drawer: f32,
-    drawer_opens: u32,
+    drawer_shown: f32,
+    drawer_settle: Option<Settle>,
+    /// A finger pan is in progress (from its `Started` until it lifts), and the drawer's position
+    /// when it took hold.
+    swipe_armed: bool,
+    swipe_base: f32,
+    /// The finger's speed (drawer widths per second, smoothed) and when it last moved.
+    swipe_vel: f32,
+    swipe_at: Option<std::time::Instant>,
     /// The horizontal swipe in progress, in pixels.
     swipe: Option<f32>,
     /// Phone: a press held on a message (its menu opens after a moment): message, where, press.
@@ -607,7 +615,12 @@ impl Kojiro {
             // Phones open on the conversation (the list is a drawer), like the Claude app.
             screen: form::Screen::Chat,
             drawer: 0.,
-            drawer_opens: 0,
+            drawer_shown: 0.,
+            drawer_settle: None,
+            swipe_armed: false,
+            swipe_base: 0.,
+            swipe_vel: 0.,
+            swipe_at: None,
             swipe: None,
             msg_hold: None,
             msg_presses: 0,
@@ -855,37 +868,94 @@ impl Kojiro {
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_view = None;
         self.screen = form::Screen::Chat;
-        self.drawer = 0.;
+        (self.drawer, self.drawer_shown, self.drawer_settle) = (0., 0., None);
         cx.notify();
     }
 
     /// Opens (`true`) or closes the phone's chat drawer.
     pub(super) fn set_drawer(&mut self, open: bool, cx: &mut Context<Self>) {
-        if open && self.drawer < 1. {
-            self.drawer_opens += 1;
-        }
-        self.drawer = if open { 1. } else { 0. };
-        self.swipe = None;
+        self.settle_drawer(if open { 1. } else { 0. });
         cx.notify();
+    }
+
+    /// Lets go of the drawer at `vel` (widths per second): it springs to where it was heading.
+    fn release_drawer(&mut self, open: bool, vel: f32, cx: &mut Context<Self>) {
+        self.set_drawer(open, cx);
+        if let Some(s) = self.drawer_settle.as_mut() {
+            s.vel = vel;
+        }
+    }
+
+    /// The drawer glides to `to` from wherever it's drawn (mid-swipe included), both ways.
+    fn settle_drawer(&mut self, to: f32) {
+        self.drawer = to;
+        self.swipe = None;
+        self.drawer_settle = (self.drawer_shown != to).then(|| Settle { from: self.drawer_shown, vel: 0., at: std::time::Instant::now() });
+    }
+
+    /// Where the drawer is this frame: the settle eased over 300 ms, asking for the next frame
+    /// until it lands.
+    fn drawer_now(&mut self, window: &mut Window) -> f32 {
+        let f = match self.drawer_settle {
+            Some(s) => match s.at_time(self.drawer, s.at.elapsed().as_secs_f32()) {
+                Some(x) => {
+                    window.request_animation_frame();
+                    x
+                }
+                None => {
+                    self.drawer_settle = None;
+                    self.drawer
+                }
+            },
+            None => self.drawer,
+        };
+        self.drawer_shown = f;
+        f
     }
 
     /// A horizontal swipe drags the drawer: right opens, left closes; it settles when the
     /// gesture ends (past a third: open).
+    /// Only a finger drags it: a pan starts with `Started`, and the momentum scroll that follows a
+    /// fling (no `Started` of its own) would otherwise reopen or re-close it after it settled.
     fn on_swipe(&mut self, e: &ScrollEvent, width: f32, cx: &mut Context<Self>) {
         let ScrollDelta::Pixels(d) = e.delta else { return };
         let (dx, dy) = (f32::from(d.x), f32::from(d.y));
-        let ended = matches!(e.touch_phase, TouchPhase::Ended);
-        if self.swipe.is_none() && (dx.abs() < dy.abs() * 1.5 || dx.abs() < 2.) && !ended {
+        match e.touch_phase {
+            TouchPhase::Started => (self.swipe_armed, self.swipe) = (true, None),
+            _ if !self.swipe_armed => return,
+            _ => {}
+        }
+        let ended = matches!(e.touch_phase, TouchPhase::Ended | TouchPhase::Cancelled);
+        if ended {
+            self.swipe_armed = false;
+        }
+        if self.swipe.is_none() && (ended || dx.abs() < dy.abs() * 1.5 || dx.abs() < 2.) {
             return; // vertical: the thread's scroll
+        }
+        let panel = width * 0.86;
+        let now = std::time::Instant::now();
+        if self.swipe.is_none() {
+            // Where the drawer was when the finger took it (mid-glide included).
+            (self.swipe_base, self.drawer_settle, self.swipe_vel, self.swipe_at) = (self.drawer_shown, None, 0., Some(now));
+        }
+        if !ended && let Some(last) = self.swipe_at {
+            let dt = now.duration_since(last).as_secs_f32().max(1. / 240.);
+            self.swipe_vel = 0.6 * (dx / panel / dt) + 0.4 * self.swipe_vel;
+            self.swipe_at = Some(now);
         }
         let acc = self.swipe.unwrap_or(0.) + dx;
         self.swipe = Some(acc);
-        let base = if self.drawer >= 1. { 1. } else { 0. };
-        let frac = (base + acc / (width * 0.86)).clamp(0., 1.);
+        let frac = (self.swipe_base + acc / panel).clamp(0., 1.);
         if ended {
-            self.set_drawer(frac > if base >= 1. { 0.66 } else { 0.33 }, cx);
+            // Where the throw would carry it (UIScrollView's projection, normal deceleration)
+            // decides the side; the spring then starts at the finger's speed.
+            let vel = self.swipe_vel;
+            let open = frac + vel * 0.998 / (1. - 0.998) / 1000. > 0.5;
+            self.drawer_shown = frac;
+            self.release_drawer(open, vel, cx);
         } else {
             self.drawer = frac;
+            self.drawer_settle = None;
             cx.notify();
         }
     }
@@ -933,7 +1003,7 @@ impl Kojiro {
     fn open(&mut self, id: Option<Uuid>, cx: &mut Context<Self>) {
         self.activate(id.map_or(Tab::Draft, Tab::Chat), cx);
         self.screen = form::Screen::Chat;
-        self.drawer = 0.; // picking a chat closes the list
+        self.settle_drawer(0.); // picking a chat closes the list
     }
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2075,7 +2145,7 @@ impl Kojiro {
         // padding sets its width. Phones: clear the home indicator / bottom inset.
         let card = v_flex().w_full().p(px(6.)).gap_1().rounded(px(if phone { 24. } else { 18. }));
         let card = if phone { liquid(card, &t).when(focused, |d| d.border_color(t.colors.primary.opacity(0.45))) } else { glass(card, &t, focused) };
-        div().w_full().px(relative(pad)).pb(px(if self.form.touch() { 22. } else { 10. })).child(card
+        div().w_full().px(relative(pad)).pb(px(if self.form.touch() && form::safe_area().1 == 0. { 22. } else { 10. })).child(card
             .children(quoted.map(|q| {
                 h_flex().mx_1().gap_2().pl_2().pr_1().py_1().rounded_lg().bg(t.colors.muted.opacity(0.6)).text_xs().text_color(muted)
                     .child(sf("arrowshape.turn.up.left").with_size(px(15.)).text_color(accent))
@@ -2276,6 +2346,31 @@ impl Kojiro {
     }
 }
 
+/// The drawer gliding to its target: a critically damped spring (UIKit's feel) from where it was
+/// let go, at the speed it was thrown.
+#[derive(Clone, Copy)]
+struct Settle {
+    from: f32,
+    /// Drawer widths per second.
+    vel: f32,
+    at: std::time::Instant,
+}
+
+impl Settle {
+    /// Natural frequency: lands in about 0.3 s.
+    const OMEGA: f32 = 22.;
+
+    /// The position `t` seconds in, or `None` once it has landed.
+    fn at_time(&self, to: f32, t: f32) -> Option<f32> {
+        let d = self.from - to;
+        let decay = (-Self::OMEGA * t).exp();
+        let x = to + (d + (self.vel + Self::OMEGA * d) * t) * decay;
+        let v = (self.vel - Self::OMEGA * (self.vel + Self::OMEGA * d) * t) * decay;
+        // Landed: under a point from the target (0.002 of the drawer) and barely moving.
+        ((x - to).abs() > 0.002 || v.abs() > 0.05).then_some(x.clamp(0., 1.))
+    }
+}
+
 impl Render for Kojiro {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.preview_begin_frame();
@@ -2289,9 +2384,15 @@ impl Render for Kojiro {
         if self.side_tab == Some(SideTab::Files) && (self.tree || self.screen == form::Screen::Side) {
             self.files_view.refresh(false, cx);
         }
+        // Content stays clear of the status bar, notch and home indicator; the background fills them.
+        let (safe_top, safe_bottom, safe_left, safe_right) = form::safe_area();
         v_flex()
             .size_full()
             .relative()
+            .pt(px(safe_top))
+            .pb(px(safe_bottom))
+            .pl(px(safe_left))
+            .pr(px(safe_right))
             .key_context("Kojiro")
             .track_focus(&self.focus)
             // GNOME (client-side decorations): window buttons in the desktop's order, drag and
@@ -2472,27 +2573,33 @@ impl Render for Kojiro {
                     let screen = match self.screen {
                         // The conversation, the chat list sliding over it from the left.
                         form::Screen::Chat => {
-                            let (f, panel_w) = (self.drawer, width * 0.86);
-                            let dragging = self.swipe.is_some();
+                            let (f, panel_w) = (self.drawer_now(window), width * 0.86);
                             let drawer = (f > 0.).then(|| {
                                 let panel = div().absolute().top_0().bottom_0().left(px(-panel_w * (1. - f))).w(px(panel_w)).bg(theme.colors.background)
                                     .border_r_1().border_color(hsla(0., 0., 1., 0.06))
                                     .shadow(vec![BoxShadow { color: hsla(0., 0., 0., 0.45), offset: point(px(8.), px(0.)), blur_radius: px(30.), spread_radius: px(0.), inset: false }])
                                     .child(self.sidebar(cx));
-                                let panel = if dragging || f < 1. {
-                                    panel.into_any_element()
-                                } else {
-                                    panel.with_animation(SharedString::from(format!("drawer-{}", self.drawer_opens)), Animation::new(std::time::Duration::from_millis(260)).with_easing(ease_out_quint()), move |d, t| d.left(px(-panel_w * (1. - t)))).into_any_element()
-                                };
                                 div().absolute().inset_0()
                                     .child(div().id("drawer-scrim").absolute().inset_0().bg(hsla(0., 0., 0., 0.45 * f)).on_click(cx.listener(|v, _, _, cx| v.set_drawer(false, cx))))
                                     .child(panel)
                             });
+                            // The swipe sees every pan first (capture), so the chat list inside the open
+                            // drawer doesn't swallow the one that closes it; a horizontal drag, once it
+                            // has the drawer, doesn't scroll what's under it.
+                            let me = cx.entity().downgrade();
+                            let swipes = canvas(|_, _, _| (), move |_, _, window, _| {
+                                window.on_mouse_event(move |e: &ScrollEvent, phase, _, cx| {
+                                    if phase == DispatchPhase::Capture
+                                        && me.update(cx, |v, cx| { v.on_swipe(e, width, cx); v.swipe.is_some() }).unwrap_or(false)
+                                    {
+                                        cx.stop_propagation();
+                                    }
+                                });
+                            }).absolute().size_0();
                             div().id("phone-chat").size_full().relative()
-                                
-                                .on_scroll(cx.listener(move |v, e: &ScrollEvent, _, cx| v.on_swipe(e, width, cx)))
                                 .child(main)
                                 .children(drawer)
+                                .child(swipes)
                                 .into_any_element()
                         }
                         form::Screen::Side => v_flex().size_full().bg(theme.colors.sidebar)
@@ -2628,6 +2735,8 @@ pub fn run() -> anyhow::Result<()> {
 }
 
 /// Reaches the kernel (starting it when none runs; in-process on mobile) before any window.
+pub use form::set_safe_area;
+
 pub fn connect() -> anyhow::Result<()> {
     let l = RT.block_on(Link::connect())?;
     LINK.set(l).ok();
@@ -2637,7 +2746,7 @@ pub fn connect() -> anyhow::Result<()> {
 /// Shared startup for every platform: keymap, menus, theme, main window. Mobile entry points
 /// (`crate::mobile`) build the `Application` on their own platform and call this.
 pub fn launch(app: Application) {
-    app.with_assets(AppAssets).run(|cx| {
+    let start = |cx: &mut App| {
         gpui_kit::init(cx);
         cx.bind_keys([
             KeyBinding::new(key("cmd-shift-l"), CommandPalette, None),
@@ -2701,7 +2810,16 @@ pub fn launch(app: Application) {
             k
         })).detach_and_log_err(cx);
         cx.activate(true);
-    });
+    };
+    let app = app.with_assets(AppAssets);
+    // On iOS and Android the platform's run loop belongs to UIKit / the activity: `Platform::run`
+    // only registers the launch callback and returns, so `Application::run` would drop the app as
+    // soon as it launched (and the first async task would find it gone). The embedded handle keeps
+    // it for the life of the process.
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    std::mem::forget(app.run_embedded(start));
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    app.run(start);
 }
 
 /// What went into a reply besides the conversation: referenced chats and documents, and the
@@ -2815,5 +2933,20 @@ mod step_place_tests {
         assert_eq!(pieces(text, &cuts), vec!["Let me look.", " Found it: the bug is here.", " Fixed."]);
         // An offset inside a character moves back to its start.
         assert_eq!(cuts_of("aé b", &[step("x", 2)]), vec![1]);
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    #[test]
+    fn spring_starts_at_the_finger_and_lands() {
+        let s = super::Settle { from: 0.4, vel: 3., at: std::time::Instant::now() };
+        // At release: the release point, moving at the throw's speed.
+        assert!((s.at_time(1., 0.).unwrap() - 0.4).abs() < 1e-6);
+        let dt = 1e-4;
+        assert!(((s.at_time(1., dt).unwrap() - 0.4) / dt - 3.).abs() < 0.05);
+        // Lands within half a second, and stays inside the track meanwhile.
+        assert!((0..50).filter_map(|i| s.at_time(1., i as f32 / 100.)).all(|x| (0. ..=1.).contains(&x)));
+        assert!(s.at_time(1., 0.6).is_none());
     }
 }

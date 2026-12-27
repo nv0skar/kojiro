@@ -1,6 +1,6 @@
 diff -ruN a/src/ios/display.rs b/src/ios/display.rs
 --- a/src/ios/display.rs	2006-07-24 03:21:28
-+++ b/src/ios/display.rs	2026-12-24 01:22:32
++++ b/src/ios/display.rs	2026-12-27 17:53:48
 @@ -70,6 +70,11 @@
          DisplayId::new(self.screen as u64)
      }
@@ -15,7 +15,7 @@ diff -ruN a/src/ios/display.rs b/src/ios/display.rs
          // We generate a deterministic UUID based on the screen properties.
 diff -ruN a/src/ios/ffi.rs b/src/ios/ffi.rs
 --- a/src/ios/ffi.rs	2006-07-24 03:21:28
-+++ b/src/ios/ffi.rs	2026-12-24 01:22:21
++++ b/src/ios/ffi.rs	2026-12-27 17:53:48
 @@ -558,7 +558,7 @@
                  },
                  |_, cx| cx.new(|_| gpui::Empty),
@@ -27,7 +27,7 @@ diff -ruN a/src/ios/ffi.rs b/src/ios/ffi.rs
      });
 diff -ruN a/src/ios/platform.rs b/src/ios/platform.rs
 --- a/src/ios/platform.rs	2006-07-24 03:21:28
-+++ b/src/ios/platform.rs	2026-12-24 01:22:32
++++ b/src/ios/platform.rs	2026-12-27 17:53:48
 @@ -346,6 +346,14 @@
          Task::ready(Err(anyhow!("Keychain not yet implemented for iOS")))
      }
@@ -45,7 +45,7 @@ diff -ruN a/src/ios/platform.rs b/src/ios/platform.rs
      }
 diff -ruN a/src/ios/text_system.rs b/src/ios/text_system.rs
 --- a/src/ios/text_system.rs	2006-07-24 03:21:28
-+++ b/src/ios/text_system.rs	2026-12-24 01:22:21
++++ b/src/ios/text_system.rs	2026-12-27 17:53:48
 @@ -33,7 +33,7 @@
      source::SystemSource,
      sources::mem::MemSource,
@@ -91,7 +91,7 @@ diff -ruN a/src/ios/text_system.rs b/src/ios/text_system.rs
              font_size,
 diff -ruN a/src/ios/window.rs b/src/ios/window.rs
 --- a/src/ios/window.rs	2006-07-24 03:21:28
-+++ b/src/ios/window.rs	2026-12-24 01:22:21
++++ b/src/ios/window.rs	2026-12-27 17:53:48
 @@ -22,6 +22,7 @@
      WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams, WindowVisibility,
  };
@@ -109,7 +109,24 @@ diff -ruN a/src/ios/window.rs b/src/ios/window.rs
                      Ok(context) => {
                          // Pre-populate gpu_context so WgpuRenderer::new()
                          // reuses our Metal-backed context (and its instance)
-@@ -1501,9 +1502,13 @@
+@@ -1431,6 +1432,16 @@
+         self.frame_demand.wake();
+     }
+ 
++    /// GPUI reports a focused text input appearing or going away after each frame: the software
++    /// keyboard follows it.
++    fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
++        match change {
++            gpui::TextInputStateChange::FocusGained => self.show_keyboard_with_type(crate::KeyboardType::Default),
++            gpui::TextInputStateChange::FocusLost => self.hide_keyboard(),
++            _ => {}
++        }
++    }
++
+     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
+         *self.input_callback.borrow_mut() = Some(callback);
+     }
+@@ -1501,9 +1512,13 @@
  
      fn gpu_specs(&self) -> Option<GpuSpecs> {
          let guard = self.renderer.lock();
@@ -124,7 +141,7 @@ diff -ruN a/src/ios/window.rs b/src/ios/window.rs
      fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
          // iOS handles IME positioning automatically
      }
-@@ -1537,14 +1542,14 @@
+@@ -1537,14 +1552,14 @@
  impl PlatformAtlas for FallbackAtlas {
      fn get_or_insert_with<'a>(
          &self,
@@ -141,7 +158,7 @@ diff -ruN a/src/ios/window.rs b/src/ios/window.rs
              return Ok(Some(tile.clone()));
          }
  
-@@ -1566,11 +1571,19 @@
+@@ -1566,11 +1581,19 @@
                  },
              };
  

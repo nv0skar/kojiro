@@ -4,6 +4,21 @@
 //! Desktop builds can emulate the others for development: `kojiro --ui phone|tablet` or
 //! `KOJIRO_UI=phone|tablet`. On iOS/Android the form factor follows the screen width.
 
+/// The platform's safe-area insets `(top, bottom, left, right)` in points (status bar, notch,
+/// home indicator), set by the mobile shell; none on desktop.
+pub type Insets = fn() -> (f32, f32, f32, f32);
+
+static SAFE_AREA: std::sync::OnceLock<Insets> = std::sync::OnceLock::new();
+
+pub fn set_safe_area(insets: Insets) {
+    SAFE_AREA.set(insets).ok();
+}
+
+/// Read every frame, so rotation and a call bar resizing the safe area are followed.
+pub fn safe_area() -> (f32, f32, f32, f32) {
+    SAFE_AREA.get().map_or((0., 0., 0., 0.), |f| f())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Form {
     Desktop,

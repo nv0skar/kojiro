@@ -6,6 +6,8 @@ pub use kojiro_commons::{acp, adopt_login_path, db, io, llm, mcp, skills, store}
 
 mod ui;
 
+pub use ui::set_safe_area;
+
 /// Start the UI on an already-constructed gpui application (any platform backend). The kernel
 /// runs in-process there (no `ipc` feature).
 pub fn launch(app: gpui_kit::Application) {
