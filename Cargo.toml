@@ -60,9 +60,8 @@ ipc = ["kojiro-commons/ipc"]
 
 [dependencies]
 kojiro-commons = { path = "commons", default-features = false }
-# The cross-platform host, components and packaging (../gpui_universal; a git dependency once
-# it's published).
-gpui-universal = { path = "../gpui_universal/universal", features = ["icons", "math", "webview", "bridge"] }
+# The cross-platform host, components and packaging (github.com/nv0skar/gpui_universal).
+gpui-universal = { git = "https://github.com/nv0skar/gpui_universal", features = ["icons", "math", "webview", "bridge", "media"] }
 anyhow = "1.0.105"
 base64 = "0.23.1"
 dirs = "7.0.0"
@@ -75,7 +74,8 @@ serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["full"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 wry = "0.58"
-cpal = "0.18.2"
+# The version gpui-kit's speech input uses: two cpal versions can't link (both link alsa).
+cpal = "0.15.3"
 
 # gpui is unusably slow unoptimised; keep our crate fast to rebuild but optimise every dependency.
 [profile.dev.package."*"]

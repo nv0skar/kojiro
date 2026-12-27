@@ -1,5 +1,6 @@
-//! Settings dialog: General · Providers · MCP · Appearance · Data. Changes apply as you make them
-//! (debounced: a value is applied once it has been stable for one tick).
+//! Settings: General · Providers · Distiller · Kernel · MCP · Appearance · Sync · Data, drawn with
+//! gpui-kit's settings panel (sidebar, search, rows that stack in a narrow pane). Changes apply as
+//! you make them, once they hold still (gpui_universal's `persist::Debounce`).
 
 use crate::ui::sf::sf;
 use gpui_kit::{
@@ -9,18 +10,22 @@ use gpui_kit::{
         input::{Input, InputState, Textarea, TextareaState},
         searchable_list::SearchableVec,
         select::{Select, SelectState},
+        color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
+        setting::{RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings as Panel, SettingsState},
+        theme::Colorize as _,
         slider::{Slider, SliderState},
         switch::Switch,
         text::TextView,
     },
     *,
 };
+use gpui_universal::persist::Debounce;
 
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::prelude::FluentBuilder;
 
 use super::Kojiro;
-use crate::store::{Backend, Layout, Palette, Provider, Settings, dir, hex};
+use crate::store::{Backend, Layout, Palette, Provider, Settings, dir};
 
 type Field = Entity<InputState>;
 type FontPick = Entity<SelectState<SearchableVec<String>>>;
@@ -50,9 +55,10 @@ pub struct SettingsView {
     app: Entity<Kojiro>,
     /// Rendered inside the main window (phone/tablet) rather than in its own window.
     embedded: bool,
+    /// The page shown in the touch layout (its chips pick it).
     tab: usize,
-    /// The body's scroll position, which its rubber band follows.
-    scroll: ScrollHandle,
+    /// The desktop panel's state (selected page, search).
+    panel: Entity<SettingsState>,
     auto_sort: bool,
     /// The distiller: on, its engine (None, an agent by name, or the endpoint below), the
     /// endpoint's base / key / model, quiet minutes, chats per hour, the octobrain binary.
@@ -76,8 +82,10 @@ pub struct SettingsView {
     mcp: Vec<(Field, Field)>,
     new_folder: Field,
     fonts: [FontPick; 3],
-    /// base, accent, editor, panel, text
+    /// base, accent, editor, panel, text (as `#rrggbb`), and their colour pickers, which write
+    /// into them.
     palette: [Field; 5],
+    pickers: [Entity<ColorPickerState>; 5],
     size: Entity<SliderState>,
     ui_size: Entity<SliderState>,
     line_height: Entity<SliderState>,
@@ -96,9 +104,15 @@ pub struct SettingsView {
     dictation: [Field; 4],
     /// Dictation through an OpenAI-compatible provider's account (by name).
     dictation_provider: Option<String>,
-    /// Last applied settings (JSON) and the candidate seen on the previous tick.
-    applied: String,
-    pending: String,
+    /// Peer sync: where this kernel serves, its secret, how often to sync; and the peers (name,
+    /// URL, secret) with the environment variable their secret may come from.
+    peer_listen: Field,
+    peer_token: Field,
+    peer_every: Field,
+    peer_token_env: Option<String>,
+    peers: Vec<([Field; 3], Option<String>)>,
+    /// Settings applied once they hold still.
+    debounce: Debounce,
 }
 
 /// Built-in palettes: (name, [base, accent, editor, panel, text]).
@@ -222,15 +236,26 @@ And the Galois group?
 - **Timestamps:** messages are spread evenly between `created` and `updated`.
 - **Not carried:** branches and attachment files (`> Attachment:` lines stay as text). Use JSON for a lossless copy."#;
 
-const SECTIONS: [(&str, &str); 7] = [
+const SECTIONS: [(&str, &str); 8] = [
     ("General", "gearshape.2"),
     ("Providers", "arrow.up"),
     ("Distiller", "brain"),
     ("Kernel", "cpu"),
     ("MCP servers", "folder"),
     ("Appearance", "paintpalette"),
+    ("Sync", "arrow.clockwise"),
     ("Data", "folder.badge.plus"),
 ];
+
+/// A settings page: its groups of rows.
+type Groups = Vec<SettingGroup>;
+
+/// A setting item's element. The panel is rebuilt every frame and draws each visible item once,
+/// so the control built for this frame is handed over on the first call.
+fn once(el: impl IntoElement) -> impl Fn(&RenderOptions, &mut Window, &mut App) -> AnyElement + 'static {
+    let cell = std::cell::RefCell::new(Some(el.into_any_element()));
+    move |_, _, _| cell.borrow_mut().take().unwrap_or_else(|| div().into_any_element())
+}
 
 impl SettingsView {
     fn new(app: Entity<Kojiro>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -257,10 +282,45 @@ impl SettingsView {
         for f in &palette {
             cx.observe(f, |_, _, cx| cx.notify()).detach(); // live swatches
         }
+        let pickers: [Entity<ColorPickerState>; 5] = std::array::from_fn(|i| {
+            let v = palette[i].read(cx).value().to_string();
+            let start = Hsla::parse_hex(&v).unwrap_or_else(|_| hsla(0., 0., 0., 1.));
+            let picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(start));
+            // A colour picked becomes the field's `#rrggbb`, which is what's saved.
+            cx.subscribe_in(&picker, window, move |v: &mut Self, _, ev: &ColorPickerEvent, window, cx| {
+                if let ColorPickerEvent::Change(Some(c)) = ev {
+                    let hex = c.to_hex();
+                    v.palette[i].update(cx, |s, cx| s.set_value(hex, window, cx));
+                    cx.notify();
+                }
+            })
+            .detach();
+            picker
+        });
+        let secret = |v: &str, ph: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+            let v = v.to_owned();
+            cx.new(|cx| {
+                let mut i = InputState::new(window, cx).placeholder(ph).masked(true);
+                i.set_value(v, window, cx);
+                i
+            })
+        };
+        let peers = s
+            .peers
+            .list
+            .iter()
+            .map(|p| ([field(&p.name, "mac", window, cx), field(&p.url, "ws://mac.local:7790", window, cx), secret(&p.token, "its secret", window, cx)], p.token_env.clone()))
+            .collect();
         let mut this = Self {
-            scroll: ScrollHandle::new(),
+            panel: cx.new(|cx| SettingsState::new(window, cx)),
+            peer_listen: field(s.peers.listen.as_deref().unwrap_or(""), "blank: don't serve (0.0.0.0:7790 to serve)", window, cx),
+            peer_token: secret(&s.peers.token, "the secret peers present", window, cx),
+            peer_every: field(&s.peers.every_minutes.to_string(), "5", window, cx),
+            peer_token_env: s.peers.token_env.clone(),
+            peers,
             fonts: [pick(&s.fonts.ui, window, cx), pick(&s.fonts.prose, window, cx), pick(&s.fonts.mono, window, cx)],
             palette,
+            pickers,
             size: cx.new(|_| SliderState::new().min(12.).max(22.).step(1.).default_value(s.fonts.size)),
             providers: s.providers.iter().map(|p| provider_form(p, window, cx)).collect(),
             mcp: s.mcp_servers.iter().map(|(n, c)| (field(n, "name", window, cx), field(c, "command and args", window, cx))).collect(),
@@ -337,10 +397,9 @@ impl SettingsView {
             app,
             embedded: false,
             tab: 0,
-            applied: String::new(),
-            pending: String::new(),
+            debounce: Debounce::default(),
         };
-        this.applied = this.snapshot(cx);
+        this.debounce = Debounce::new(&this.collect(cx));
         // Live apply: poll the form (cheap: a few reads + one small JSON) and apply changes that
         // have settled, so typing a command doesn't respawn the agent per keystroke.
         cx.spawn(async move |this, cx| loop {
@@ -353,20 +412,10 @@ impl SettingsView {
         this
     }
 
-    fn snapshot(&self, cx: &App) -> String {
-        serde_json::to_string(&self.collect(cx)).unwrap_or_default()
-    }
-
     fn tick(&mut self, cx: &mut Context<Self>) {
-        let now = self.snapshot(cx);
-        if now == self.applied {
-            self.pending.clear();
-        } else if now == self.pending {
-            self.applied = now;
-            let s = self.collect(cx);
+        let now = self.collect(cx);
+        if let Some(s) = self.debounce.tick(now) {
             self.app.update(cx, |a, cx| a.settings_changed(s, cx));
-        } else {
-            self.pending = now;
         }
     }
 
@@ -412,6 +461,18 @@ impl SettingsView {
             language: Some(v(&self.dictation[3])).filter(|l| !l.is_empty()),
             provider: self.dictation_provider.clone(),
         };
+        s.peers = crate::store::Peers {
+            listen: Some(v(&self.peer_listen)).filter(|l| !l.is_empty()),
+            token: v(&self.peer_token),
+            token_env: self.peer_token_env.clone(),
+            list: self
+                .peers
+                .iter()
+                .map(|([name, url, token], env)| crate::store::Peer { name: v(name), url: v(url), token: v(token), token_env: env.clone() })
+                .filter(|p| !p.name.is_empty() && !p.url.is_empty())
+                .collect(),
+            every_minutes: v(&self.peer_every).parse().unwrap_or(s.peers.every_minutes),
+        };
         let path = |f: &Field| Some(v(f)).filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
         (s.system_prompt_file, s.prompts_dir, s.skills_dir) = (path(&self.prompt_file), path(&self.prompts_dir), path(&self.skills_dir));
         s.providers = self
@@ -452,66 +513,41 @@ impl SettingsView {
         s
     }
 
-    fn label(text: &'static str, cx: &App) -> Div {
-        div().text_xs().text_color(cx.theme().colors.muted_foreground).child(text)
-    }
-
-    /// A grouped card: optional caption above, rows separated by hairlines.
-    fn card(title: Option<&'static str>, rows: Vec<AnyElement>, cx: &App) -> Div {
-        let t = cx.theme();
-        let n = rows.len();
-        v_flex()
-            .gap_1p5()
-            .children(title.map(|tt| div().px_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(t.colors.muted_foreground).child(tt.to_uppercase())))
-            .child(
-                v_flex().rounded_lg().border_1().border_color(t.colors.border).bg(t.colors.muted.opacity(0.45)).children(
-                    rows.into_iter().enumerate().map(|(i, r)| div().when(i + 1 < n, |d| d.border_b_1().border_color(t.colors.border)).child(r)),
-                ),
-            )
-    }
-
-    /// Label + hint on the left, control in a fixed column on the right; stacked (control under
-    /// the label, full width) on a phone.
-    fn row(label: impl Into<SharedString>, hint: impl Into<SharedString>, control: impl IntoElement, cx: &App) -> AnyElement {
-        let hint: SharedString = hint.into();
-        if STACKED.load(std::sync::atomic::Ordering::Relaxed) {
-            return v_flex()
-                .px_4()
-                .py_2p5()
-                .gap_2()
-                .child(
-                    v_flex().gap_0p5().child(div().text_sm().child(label.into()))
-                        .when(!hint.is_empty(), |d| d.child(div().text_xs().text_color(cx.theme().colors.muted_foreground).child(hint))),
-                )
-                .child(h_flex().w_full().justify_end().child(control))
-                .into_any_element();
+    /// A group of rows, with its caption.
+    fn card(title: Option<&'static str>, rows: Vec<SettingItem>, _cx: &App) -> SettingGroup {
+        let g = SettingGroup::new().items(rows);
+        match title {
+            Some(t) => g.title(t),
+            None => g,
         }
-        h_flex()
-            .px_4()
-            .py_2p5()
-            .gap_6()
-            .items_center()
-            .child(
-                v_flex().flex_1().min_w_0().gap_0p5().child(div().text_sm().child(label.into()))
-                    .when(!hint.is_empty(), |d| d.child(div().text_xs().text_color(cx.theme().colors.muted_foreground).child(hint))),
-            )
-            .child(h_flex().w(px(300.)).flex_none().justify_end().child(control))
-            .into_any_element()
     }
 
-    /// Full-width row for tall controls (text areas, lists).
-    fn block(label: &'static str, hint: &'static str, control: impl IntoElement, cx: &App) -> AnyElement {
-        v_flex()
-            .px_4()
-            .py_3()
+    /// A row: label and hint, the control beside them (under them when the pane is narrow, which
+    /// the panel decides from its width). The label and hint are what search matches.
+    fn row(label: impl Into<SharedString>, hint: impl Into<SharedString>, control: impl IntoElement, _cx: &App) -> SettingItem {
+        let hint: SharedString = hint.into();
+        let item = SettingItem::new(label, SettingField::<SharedString>::render(once(control)));
+        if hint.is_empty() { item } else { item.description(hint) }
+    }
+
+    /// A full-width row for tall controls (text areas, lists).
+    fn block(label: &'static str, hint: &'static str, control: impl IntoElement, cx: &App) -> SettingItem {
+        let muted = cx.theme().colors.muted_foreground;
+        let el = v_flex()
+            .w_full()
             .gap_2()
-            .child(v_flex().gap_0p5().child(div().text_sm().child(label)).when(!hint.is_empty(), |d| d.child(Self::label(hint, cx))))
-            .child(control)
-            .into_any_element()
+            .child(v_flex().gap_0p5().child(div().text_sm().child(label)).when(!hint.is_empty(), |d| d.child(div().text_xs().text_color(muted).child(hint))))
+            .child(control);
+        SettingItem::render(once(el)).keywords([label, hint])
+    }
+
+    /// A free-form row (a list entry, a header with its own controls).
+    fn item(el: impl IntoElement) -> SettingItem {
+        SettingItem::render(once(el))
     }
 
     /// Path input with a "Choose…" picker.
-    fn path_row(&self, id: impl Into<ElementId>, label: &'static str, hint: String, field: &Field, dirs: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn path_row(&self, id: impl Into<ElementId>, label: &'static str, hint: String, field: &Field, dirs: bool, cx: &mut Context<Self>) -> SettingItem {
         let f = field.clone();
                     let pick = Button::new(id).small().label("Choose…").on_click(cx.listener(move |_, _, window, cx| {
             let rx = cx.prompt_for_paths(PathPromptOptions { files: !dirs, directories: dirs, multiple: false, prompt: None });
@@ -529,18 +565,17 @@ impl SettingsView {
         Self::row(label, hint, h_flex().w_full().gap_2().child(div().flex_1().min_w_0().child(Input::new(field).small())).child(pick), cx)
     }
 
-    fn general(&self, cx: &mut Context<Self>) -> Div {
+    fn general(&self, cx: &mut Context<Self>) -> Groups {
         let t = cx.theme().clone();
         let presets = crate::skills::presets(Some(std::path::Path::new(&*self.prompts_dir.read(cx).value())));
         let skills = crate::skills::skills(Some(std::path::Path::new(&*self.skills_dir.read(cx).value())));
-        let folders: Vec<AnyElement> = self.folders.iter().cloned().enumerate().map(|(i, f)| {
-            h_flex().px_4().py_1p5().gap_2().items_center()
+        let folders: Vec<SettingItem> = self.folders.iter().cloned().enumerate().map(|(i, f)| {
+            Self::item(h_flex().w_full().gap_2().items_center()
                 .child(Icon::new(sf("folder")).with_size(px(15.)).text_color(t.colors.primary))
                 .child(div().flex_1().child(f))
-                .child(Button::new(("rmf", i)).ghost().with_size(px(24.)).icon(sf("xmark")).on_click(cx.listener(move |v, _, _, cx| { v.folders.remove(i); cx.notify() })))
-                .into_any_element()
+                .child(Button::new(("rmf", i)).ghost().with_size(px(24.)).icon(sf("xmark")).on_click(cx.listener(move |v, _, _, cx| { v.folders.remove(i); cx.notify() }))))
         }).collect();
-        let add_folder = h_flex().px_4().py_2().gap_2()
+        let add_folder = h_flex().w_full().gap_2()
             .child(div().flex_1().child(Input::new(&self.new_folder).small()))
             .child(Button::new("addf").small().label("Add").on_click(cx.listener(|v, _, window, cx| {
                 let f = v.new_folder.read(cx).value().trim().to_string();
@@ -549,26 +584,25 @@ impl SettingsView {
                 }
                 v.new_folder.update(cx, |s, cx| s.set_value("", window, cx));
                 cx.notify();
-            })))
-            .into_any_element();
-        v_flex()
-            .gap_6()
-            .child(Self::card(Some("System prompt"), vec![
+            })));
+        let add_folder = Self::item(add_folder);
+        vec![
+            Self::card(Some("System prompt"), vec![
                 Self::block("Inline prompt", "Used when no file or preset is selected.", Textarea::new(&self.prompt), cx),
                 self.path_row("pick-pf", "Prompt file", "Overrides the inline prompt when set.".into(), &self.prompt_file, false, cx),
                 self.path_row("pick-pd", "Prompts folder", format!("Each .md is a preset you can pick in the prompt bar · {} found", presets.len()), &self.prompts_dir, true, cx),
-            ], cx))
-            .child(Self::card(Some("Skills"), vec![
+            ], cx),
+            Self::card(Some("Skills"), vec![
                 self.path_row("pick-sd", "Skills folder", format!("<skill>/SKILL.md · offered via load_skill and /commands · {} found", skills.len()), &self.skills_dir, true, cx),
-            ], cx))
-            .child(Self::card(Some("Chats"), vec![
+            ], cx),
+            Self::card(Some("Chats"), vec![
                 Self::row("Auto-sort new chats", "After the first reply the model titles the chat and files it into a folder.",
                     Switch::new("auto").checked(self.auto_sort).on_change(cx.listener(|v, b: &bool, _, cx| { v.auto_sort = *b; cx.notify() })), cx),
                 Self::row("Enter sends", "Otherwise ⌘Enter sends and Enter adds a line.",
                     Switch::new("enter").checked(self.layout.send_on_enter).on_change(cx.listener(|v, b: &bool, _, cx| { v.layout.send_on_enter = *b; cx.notify() })), cx),
-            ], cx))
-            .child(Self::card(Some("Folders"), folders.into_iter().chain([add_folder]).collect(), cx))
-            .child(Self::card(Some("Dictation"), vec![
+            ], cx),
+            Self::card(Some("Folders"), folders.into_iter().chain([add_folder]).collect(), cx),
+            Self::card(Some("Dictation"), vec![
                 {
                     // An OpenAI-compatible provider's account, whichever provider chats.
                     let names: Vec<String> = self.providers.iter().filter(|p| !p.acp).map(|p| p.name.read(cx).value().to_string()).collect();
@@ -588,11 +622,12 @@ impl SettingsView {
                 Self::row("API key", "", div().w_full().child(Input::new(&self.dictation[1]).small()), cx),
                 Self::row("Model", "", div().w_full().child(Input::new(&self.dictation[2]).small()), cx),
                 Self::row("Language", "Two letters; blank uses the system's (or the model guesses).", div().w_full().child(Input::new(&self.dictation[3]).small()), cx),
-            ], cx))
+            ], cx),
+        ]
     }
 
     /// The distiller: what turns quiet chats into Octobrain memories, and what it has done.
-    fn distiller(&mut self, cx: &mut Context<Self>) -> Div {
+    fn distiller(&mut self, cx: &mut Context<Self>) -> Groups {
         let t = cx.theme().clone();
         if self.distill_stats.as_ref().is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_secs(30))
             && let Some(kojiro_commons::proto::Resp::DistillStats(st)) = super::ask(kojiro_commons::proto::Req::DistillStats) {
@@ -675,15 +710,11 @@ impl SettingsView {
                 rows
             }
         };
-        v_flex()
-            .gap_6()
-            .child(Self::card(Some("Distiller"), rows, cx))
-            .child(Self::card(Some("Pacing and memory"), pacing, cx))
-            .child(Self::card(Some("Activity"), stats, cx))
+        vec![Self::card(Some("Distiller"), rows, cx), Self::card(Some("Pacing and memory"), pacing, cx), Self::card(Some("Activity"), stats, cx)]
     }
 
     /// What the kernel does in the background, each job with its state.
-    fn kernel(&mut self, cx: &mut Context<Self>) -> Div {
+    fn kernel(&mut self, cx: &mut Context<Self>) -> Groups {
         use kojiro_commons::proto::{Req, Resp};
         let t = cx.theme().clone();
         if self.kernel_status.as_ref().is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_secs(5)) {
@@ -698,44 +729,41 @@ impl SettingsView {
             .detach();
         }
         let Some((_, st)) = self.kernel_status.clone() else {
-            return v_flex().child(Self::card(Some("Kernel"), vec![Self::row("Not running", "The app starts it when it needs it.", div(), cx)], cx));
+            return vec![Self::card(Some("Kernel"), vec![Self::row("Not running", "The app starts it when it needs it.", div(), cx)], cx)];
         };
         let mb = |b: u64| format!("{:.1} MB", b as f64 / 1e6);
         let up = kojiro_commons::store::now().saturating_sub(st.started);
         let act = |id: &'static str, label: &'static str, req: fn() -> Req| Button::new(id).small().label(label).on_click(move |_, _, _| super::tell(req()));
         let note = |s: &str| div().text_xs().text_color(t.colors.muted_foreground).child(s.to_string());
-        v_flex()
-            .gap_6()
-            .child(div().text_sm().text_color(t.colors.muted_foreground).child(
-                "One background process owns the database. The app, the TUI, the CLI, and Claude Code's hooks all talk to it, and it keeps working when they close.",
-            ))
-            .child(Self::card(Some("Process"), vec![
+        vec![
+            Self::card(Some("Process"), vec![
                 Self::row("Running", format!("pid {} · for {}h {:02}m", st.pid, up / 3600, up / 60 % 60), div(), cx),
                 Self::row("Storage", format!("database {} · attachments {} · read pages {}", mb(st.db_bytes), mb(st.files_bytes), mb(st.docs_bytes)), div(), cx),
                 Self::row("Chats", format!("{}{}", st.chats, if st.live.is_empty() { String::new() } else { format!(" · {} generating now", st.live.len()) }), div(), cx),
-            ], cx))
-            .child(Self::card(Some("Conversations from your harnesses"), vec![
+            ], cx)
+            .description("One background process owns the database. The app, the TUI, the CLI, and Claude Code's hooks all talk to it, and it keeps working when they close."),
+            Self::card(Some("Conversations from your harnesses"), vec![
                 Self::block("Watched", "Claude Code and octomind sessions are imported as they're written; a resumed session merges into its chat.", v_flex().gap_0p5().children(st.watched.iter().map(|w| note(w))), cx),
                 Self::row("Not imported yet", format!("{} sessions (Review them in the sidebar's Found banner)", st.found), act("k-rescan", "Rescan now", || Req::Scan), cx),
-            ], cx))
-            .child(Self::card(Some("Semantic search"), vec![
+            ], cx),
+            Self::card(Some("Semantic search"), vec![
                 Self::row(
                     "Embeddings",
                     if st.embed_on { format!("{} messages embedded · {} waiting (worked through in small batches)", st.embedded.0, st.embedded.1) } else { "Off (settings.json › embed)".into() },
                     div(),
                     cx,
                 ),
-            ], cx))
-            .child(Self::card(Some("Knowledge folders"), vec![
+            ], cx),
+            Self::card(Some("Knowledge folders"), vec![
                 Self::row(
                     "Reading",
                     format!("{} folders · {} pages read · {} waiting. Only files you ask for are read: text layer, or a vision model for scans and formulas, then embedded.", st.roots, st.reading.0, st.reading.1),
                     div(),
                     cx,
                 ),
-            ], cx))
-            .child(Self::card(Some("Distiller"), vec![Self::row("State", st.distill.clone(), div(), cx)], cx))
-            .child(Self::card(Some("Maintenance"), vec![
+            ], cx),
+            Self::card(Some("Distiller"), vec![Self::row("State", st.distill.clone(), div(), cx)], cx),
+            Self::card(Some("Maintenance"), vec![
                 Self::row(
                     "Daily",
                     "Drops what deleted chats and documents left behind (vectors, pages, distilled knowledge, unused attachments), trims the distiller's log, and folds the WAL back.",
@@ -760,17 +788,18 @@ impl SettingsView {
                     div(),
                     cx,
                 ),
-            ], cx))
-            .child(Self::card(Some("Sync"), vec![
+            ], cx),
+            Self::card(Some("Sync"), vec![
                 Self::row("Turso Cloud", if st.synced { "Pushes on save, pulls every minute." } else { "Local only (Settings › Data to set it up)." }, act("k-sync", "Sync now", || Req::Sync), cx),
-            ], cx))
+            ], cx),
+        ]
     }
 
-    fn providers(&self, cx: &mut Context<Self>) -> Div {
+    fn providers(&self, cx: &mut Context<Self>) -> Groups {
         let t = cx.theme().clone();
         let app = self.app.read(cx);
         let (state, active_cmd) = (app.acp_state.clone(), app.acp.as_ref().map(|a| a.command.clone()));
-        let cards: Vec<AnyElement> = self.providers.iter().enumerate().map(|(i, p)| {
+        let mut cards: Groups = self.providers.iter().enumerate().map(|(i, p)| {
             let labels: &[(&'static str, &'static str)] = if p.ws {
                 &[("Agent URL", "ws:// or wss:// — e.g. a `kojiro bridge` running on your Mac"), ("Token", "Bearer token configured on the bridge")]
             } else if p.acp {
@@ -779,11 +808,10 @@ impl SettingsView {
                 &[("Base URL", "OpenAI-compatible endpoint"), ("API key", ""), ("Chat model", ""), ("Image model", "Optional, for image generation"),
                   ("Temperature", "Blank = provider default"), ("Max tokens", "Blank = provider default"), ("Extra request JSON", "Merged into every request")]
             };
-            let head = h_flex().px_4().py_2().gap_2().items_center()
+            let head = Self::item(h_flex().w_full().gap_2().items_center()
                 .child(div().flex_1().child(Input::new(&p.name).small()))
                 .child(div().px_2().py_0p5().rounded_md().bg(t.colors.background).text_xs().text_color(t.colors.muted_foreground).child(if p.ws { "ACP · WebSocket" } else if p.acp { "ACP agent" } else { "OpenAI-compatible" }))
-                .child(Button::new(("rmp", i)).ghost().with_size(px(24.)).icon(sf("xmark")).on_click(cx.listener(move |v, _, _, cx| { v.providers.remove(i); cx.notify() })))
-                .into_any_element();
+                .child(Button::new(("rmp", i)).ghost().with_size(px(24.)).icon(sf("xmark")).on_click(cx.listener(move |v, _, _, cx| { v.providers.remove(i); cx.notify() }))));
             let mut rows = vec![head];
             rows.extend(labels.iter().zip(&p.f).map(|((l, h), f)| Self::row(*l, *h, div().w_full().child(Input::new(f).small()), cx)));
             if p.acp && !p.ws {
@@ -830,7 +858,7 @@ impl SettingsView {
                     div().px_1p5().py_0p5().rounded_sm().bg(t.colors.background).text_xs().font_family(t.mono_font_family.clone()).child(format!("/{}", c.name))
                 })), cx));
             }
-            Self::card(None, rows, cx).into_any_element()
+            Self::card(None, rows, cx)
         }).collect();
         let add = |acp: bool, ws: bool| {
             cx.listener(move |v: &mut Self, _, window, cx| {
@@ -849,32 +877,60 @@ impl SettingsView {
                 cx.notify();
             })
         };
-        v_flex().gap_4().children(cards).child(
-            h_flex().gap_2()
+        cards.push(Self::card(Some("Add a provider"), vec![Self::item(
+            h_flex().gap_2().flex_wrap()
                 .child(Button::new("addoa").small().icon(sf("plus")).label("OpenAI-compatible").on_click(add(false, false)))
                 .child(Button::new("addacp").small().icon(sf("plus")).label("ACP agent").on_click(add(true, false)))
                 .child(Button::new("addws").small().icon(sf("plus")).label("ACP over WebSocket").on_click(add(true, true))),
-        )
+        )], cx));
+        cards
     }
 
-    fn mcp(&self, cx: &mut Context<Self>) -> Div {
-        let rows: Vec<AnyElement> = self.mcp.iter().enumerate().map(|(i, (n, c))| {
-            h_flex().px_4().py_2().gap_2()
+    fn mcp(&self, cx: &mut Context<Self>) -> Groups {
+        let rows: Vec<SettingItem> = self.mcp.iter().enumerate().map(|(i, (n, c))| {
+            Self::item(h_flex().w_full().gap_2()
                 .child(div().w(px(150.)).child(Input::new(n).small()))
                 .child(div().flex_1().child(Input::new(c).small()))
-                .child(Button::new(("rmm", i)).ghost().with_size(px(24.)).icon(sf("xmark")).on_click(cx.listener(move |v, _, _, cx| { v.mcp.remove(i); cx.notify() })))
-                .into_any_element()
+                .child(Button::new(("rmm", i)).ghost().with_size(px(24.)).icon(sf("xmark")).on_click(cx.listener(move |v, _, _, cx| { v.mcp.remove(i); cx.notify() }))))
         }).collect();
-        let add = h_flex().px_4().py_2().child(Button::new("addm").small().icon(sf("plus")).label("Add server").on_click(cx.listener(|v, _, window, cx| {
+        let add = Self::item(Button::new("addm").small().icon(sf("plus")).label("Add server").on_click(cx.listener(|v, _, window, cx| {
             v.mcp.push((field("", "name", window, cx), field("", "command and args", window, cx)));
             cx.notify();
-        }))).into_any_element();
-        v_flex().gap_2()
-            .child(Self::label("Stdio servers. Their tools are offered to OpenAI-compatible models, and they are handed to ACP agents on session start. Add `kojiro mcp` to let a model manage these settings.", cx))
-            .child(Self::card(None, rows.into_iter().chain([add]).collect(), cx))
+        })));
+        vec![Self::card(Some("Stdio servers"), rows.into_iter().chain([add]).collect(), cx)
+            .description("Their tools are offered to OpenAI-compatible models, and they are handed to ACP agents on session start. Add `kojiro mcp` to let a model manage these settings.")]
     }
 
-    fn data(&self, cx: &mut Context<Self>) -> Div {
+    /// Peer sync: this kernel serving others, and the kernels it syncs with (the iPhone dials the
+    /// Mac's `kojiro sync serve`).
+    fn sync(&self, cx: &mut Context<Self>) -> Groups {
+        let peers: Vec<SettingItem> = self.peers.iter().enumerate().map(|(i, ([name, url, token], _))| {
+            Self::item(h_flex().w_full().gap_2()
+                .child(div().w(px(110.)).child(Input::new(name).small()))
+                .child(div().flex_1().min_w_0().child(Input::new(url).small()))
+                .child(div().w(px(130.)).child(Input::new(token).small()))
+                .child(Button::new(("rmpeer", i)).ghost().with_size(px(24.)).icon(sf("xmark")).on_click(cx.listener(move |v, _, _, cx| { v.peers.remove(i); cx.notify() }))))
+        }).collect();
+        let add = Self::item(Button::new("addpeer").small().icon(sf("plus")).label("Add a kernel").on_click(cx.listener(|v, _, window, cx| {
+            v.peers.push(([field("", "name", window, cx), field("", "ws://mac.local:7790", window, cx), field("", "its secret", window, cx)], None));
+            cx.notify();
+        })));
+        let now = Button::new("peer-sync-now").small().label("Sync now").on_click(|_, _, _| super::tell(kojiro_commons::proto::Req::PeerSync(None)));
+        vec![
+            Self::card(Some("Kernels to sync with"), peers.into_iter().chain([add]).collect(), cx)
+                .description("Another kernel's `kojiro sync serve` address and its secret. Chats merge both ways without a server in the middle (Loro CRDT); this device only dials out."),
+            Self::card(Some("Serve"), vec![
+                Self::row("Listen on", "Let other kernels sync with this one, e.g. 0.0.0.0:7790 or a Tailscale address. Blank: don't serve.", div().w_full().child(Input::new(&self.peer_listen).small()), cx),
+                Self::row("Secret", "What peers present when they connect. Required unless listening on loopback.", div().w_full().child(Input::new(&self.peer_token).small()), cx),
+            ], cx),
+            Self::card(Some("Schedule"), vec![
+                Self::row("Every", "Minutes between syncs when nothing changed (also on start and a few seconds after a change).", div().w(px(90.)).child(Input::new(&self.peer_every).small()), cx),
+                Self::row("Now", "With every kernel above.", now, cx),
+            ], cx),
+        ]
+    }
+
+    fn data(&self, cx: &mut Context<Self>) -> Groups {
         let app = self.app.clone();
         let act = |id: &'static str, label: &'static str, f: fn(&mut Kojiro, &mut Context<Kojiro>)| {
             let app = app.clone();
@@ -882,31 +938,31 @@ impl SettingsView {
         };
         let d = dir();
         let open = Button::new("open-dir").small().label("Open").on_click({ let d = d.clone(); move |_, _, cx| cx.open_with_system(&d) });
-        v_flex()
-            .gap_6()
-            .child(Self::card(Some("Import"), vec![
+        vec![
+            Self::card(Some("Import"), vec![
                 Self::row("Import chats", "Markdown (.md, format below), kojiro JSON (.json, lossless), or whole folders (recursive; dot-folders skipped). Re-imports merge: nothing is duplicated, new messages are added.", act("imp", "Import…", |a, cx| a.import_chats(cx)), cx),
                 Self::block("Markdown format", "One file per chat, one linear thread. Same layout as Markdown export, so exports round-trip.",
                     div().text_size(px(12.)).child(TextView::markdown("md-format", MD_FORMAT)), cx),
-            ], cx))
-            .child(Self::card(Some("Export"), vec![
+            ], cx),
+            Self::card(Some("Export"), vec![
                 Self::row("All chats as Markdown", "Current branch of each chat", act("exm", "Export…", |a, cx| a.export_markdown(true, cx)), cx),
                 Self::row("Current chat as Markdown", "", act("exc", "Export…", |a, cx| a.export_markdown(false, cx)), cx),
                 Self::row("All chats as JSON", "Lossless: every branch", act("exj", "Export…", |a, cx| a.export_json(cx)), cx),
-            ], cx))
-            .child(Self::card(Some("Sync"), vec![
+            ], cx),
+            Self::card(Some("Sync"), vec![
                 Self::row("Turso Cloud database", "Embedded replica over TLS; chats push on save and pull every minute. Applies on next launch.",
                     div().w_full().child(Input::new(&self.sync[0]).small()), cx),
                 Self::row("Auth token", "turso db tokens create <db>", div().w_full().child(Input::new(&self.sync[1]).small()), cx),
                 Self::row("Status", if crate::db::synced() { "Syncing (kojiro-sync.db)" } else { "Local only" },
                     act("sync-now", "Sync now", |a, cx| a.sync_now(cx)), cx),
-            ], cx))
-            .child(Self::card(Some("Storage"), vec![
+            ], cx),
+            Self::card(Some("Storage"), vec![
                 Self::row("Data folder", format!("{} · kojiro.db, settings.json, files/", d.display()), open, cx),
-            ], cx))
+            ], cx),
+        ]
     }
 
-    fn appearance(&self, cx: &mut Context<Self>) -> Div {
+    fn appearance(&self, cx: &mut Context<Self>) -> Groups {
         let t = cx.theme().clone();
         let preview = self.fonts[1].read(cx).selected_value().cloned().unwrap_or_default();
         let size = self.size.read(cx).value().start();
@@ -921,17 +977,21 @@ impl SettingsView {
             ("Panel background", "Sidebar, bubbles, composer"),
             ("Text", "Body text and math"),
         ];
-        let colors: Vec<AnyElement> = KEYS.iter().zip(&self.palette).map(|((name, hint), f)| {
-            let c = hex(&f.read(cx).value(), 0x000000);
+        // Each colour: gpui-kit's colour picker (swatch, hue/saturation/lightness, hex), and its hex.
+        let colors: Vec<SettingItem> = KEYS.iter().zip(self.palette.iter().zip(&self.pickers)).enumerate().map(|(i, ((name, hint), (f, picker)))| {
             Self::row(*name, *hint, h_flex().gap_2().items_center()
-                .child(div().size(px(20.)).rounded_full().border_1().border_color(t.colors.border).bg(rgb(c)))
-                .child(div().w(px(120.)).child(Input::new(f).small())), cx)
+                .child(ColorPicker::new(picker).small().accessibility_label(*name))
+                .child(div().w(px(110.)).child(Input::new(f).small()))
+                .id(("color", i)), cx)
         }).collect();
         let presets: Vec<_> = PRESETS.iter().enumerate().map(|(i, (name, cols))| {
             let cols = *cols;
             Button::new(("preset", i)).small().label(*name).on_click(cx.listener(move |v, _, w, cx| {
-                for (f, c) in v.palette.iter().zip(cols) {
+                for ((f, p), c) in v.palette.iter().zip(&v.pickers).zip(cols) {
                     f.update(cx, |s, cx| s.set_value(c, w, cx));
+                    if let Ok(h) = Hsla::parse_hex(c) {
+                        p.update(cx, |s, cx| s.set_value(h, w, cx));
+                    }
                 }
                 cx.notify();
             }))
@@ -939,16 +999,15 @@ impl SettingsView {
         let toggle = |id: &'static str, label: &'static str, hint: &'static str, on: bool, set: fn(&mut Layout, bool), cx: &mut Context<Self>| {
             Self::row(label, hint, Switch::new(id).checked(on).on_change(cx.listener(move |v, b: &bool, _, cx| { set(&mut v.layout, *b); cx.notify() })), cx)
         };
-        v_flex()
-            .gap_6()
-            .child(Self::card(Some("Layout"), vec![
+        vec![
+            Self::card(Some("Layout"), vec![
                 Self::row("Interface size", "Sidebar, tabs, menus", slider(&self.ui_size, format!("{ui_size}px")), cx),
                 Self::row("Chat side padding", "0 = full width · ⌥⌘C toggles", slider(&self.padding, if pad <= 0.001 { "full".into() } else { format!("{:.0}%", pad * 100.) }), cx),
                 Self::row("Prompt bar width", "Side padding of the prompt bar", slider(&self.composer_pad, { let c = self.composer_pad.read(cx).value().start(); if c <= 0.001 { "full".into() } else { format!("{:.0}% each side", c * 100.) } }), cx),
                 toggle("bubbles", "Message bubbles", "Your messages in rounded bubbles", self.layout.bubbles, |l, b| l.bubbles = b, cx),
                 toggle("timestamps", "Timestamps", "Relative time under each message", self.layout.timestamps, |l, b| l.timestamps = b, cx),
-            ], cx))
-            .child(Self::card(Some("Typography"), vec![
+            ], cx),
+            Self::card(Some("Typography"), vec![
                 font(0, "Interface font", "", cx),
                 font(1, "Message font", "", cx),
                 font(2, "Code font", "", cx),
@@ -960,43 +1019,38 @@ impl SettingsView {
                     TextView::markdown("font-preview", "Let $K/\\mathbb{Q}$ be the splitting field of $p$; then $[K:\\mathbb{Q}] \\mid n!$ — **bold**, *italic*, `code`.")
                         .plugin(super::math::Inline).plugin(super::math::Block),
                 ), cx),
-            ], cx))
-            .child(Self::card(Some("Theme"), std::iter::once(Self::block("Themes", "Default keeps the current look; OLED Black uses true black for OLED screens. Fine-tune below.", h_flex().gap_2().flex_wrap().children(presets), cx)).chain(colors).collect(), cx))
+            ], cx),
+            Self::card(Some("Theme"), std::iter::once(Self::block("Themes", "Default keeps the current look; OLED Black uses true black for OLED screens. Fine-tune below.", h_flex().gap_2().flex_wrap().children(presets), cx)).chain(colors).collect(), cx),
+        ]
     }
-}
 
-/// Rows stack (phone width): set by [`SettingsView::render`] for the rows it builds.
-static STACKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-impl Render for SettingsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme().clone();
-        STACKED.store(self.embedded && f32::from(window.viewport_size().width) < 600., std::sync::atomic::Ordering::Relaxed);
-        let body = match self.tab {
+    /// Section `i`'s groups.
+    fn page(&mut self, i: usize, cx: &mut Context<Self>) -> Groups {
+        match i {
             0 => self.general(cx),
             1 => self.providers(cx),
             2 => self.distiller(cx),
             3 => self.kernel(cx),
             4 => self.mcp(cx),
             5 => self.appearance(cx),
+            6 => self.sync(cx),
             _ => self.data(cx),
-        };
-        let nav = SECTIONS.iter().enumerate().map(|(i, (name, icon))| {
-            h_flex().id(("sec", i)).gap_2().px_2().py_1().rounded_sm().text_sm().cursor_pointer()
-                .when(self.tab == i, |d| d.bg(t.colors.sidebar_accent).text_color(t.colors.foreground))
-                .when(self.tab != i, |d| d.text_color(t.colors.sidebar_foreground))
-                .hover(|s| s.bg(t.colors.sidebar_accent))
-                .child(sf(icon).with_size(px(15.))).child(*name)
-                .on_click(cx.listener(move |v, _, _, cx| { v.tab = i; cx.notify() }))
-        });
-        let content = |pad: Pixels| {
-            gpui_kit::base::ScrollBounce::new("settings-bounce", &self.scroll, div().id("settings-body").size_full().track_scroll(&self.scroll).overflow_y_scroll().child(
-                v_flex().w_full().min_w_0().max_w(px(760.)).mx_auto().px(pad).pt_6().pb_8().gap_5()
-                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(SECTIONS[self.tab.min(6)].0))
-                    .child(body),
-            ))
-        };
+        }
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let _ = window;
         if self.embedded {
+            // The page the chips picked, through the same panel without its sidebar.
+            let tab = self.tab.min(SECTIONS.len() - 1);
+            let (name, icon) = SECTIONS[tab];
+            let groups = self.page(tab, cx);
+            let content = div().flex_1().min_h_0().child(
+                Panel::new("kojiro-settings-touch").sidebar_width(px(0.)).sidebar_size_range(px(0.)..px(0.)).page(SettingPage::new(name).icon(sf(icon)).groups(groups)),
+            );
             // Touch layout: header with Done, sections as a scrollable chip row, full-width content.
             let app = self.app.clone();
             let chips = SECTIONS.iter().enumerate().map(|(i, (name, icon))| {
@@ -1021,28 +1075,23 @@ impl Render for SettingsView {
                             .on_click(move |_, _, cx| app.update(cx, |a, cx| a.close_settings(cx)))),
                 )
                 .child(h_flex().id("chips").w_full().min_w_0().flex_none().gap_2().px_3().py_2().overflow_x_scroll().children(chips))
-                .child(content(px(16.)))
+                .child(content)
                 .into_any_element();
         }
+        // The desktop window: gpui-kit's settings panel, every section a page (search covers them all).
+        let pages: Vec<SettingPage> = (0..SECTIONS.len())
+            .map(|i| {
+                let (name, icon) = SECTIONS[i];
+                SettingPage::new(name).icon(sf(icon)).groups(self.page(i, cx))
+            })
+            .collect();
         v_flex()
             .size_full()
             .bg(t.colors.background)
             .text_color(t.colors.foreground)
             .text_sm()
             .child(TitleBar::new().child(div().text_sm().text_color(t.colors.muted_foreground).child("Settings")))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_stretch()
-                    .child(v_flex().w(px(190.)).p_2().gap_0p5().bg(t.colors.sidebar).border_r_1().border_color(t.colors.sidebar_border).children(nav))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(content(px(32.))),
-                    ),
-            )
+            .child(div().flex_1().min_h_0().child(Panel::new("kojiro-settings").sidebar_width(px(200.)).state(&self.panel).pages(pages)))
             .into_any_element()
     }
 }

@@ -2,7 +2,11 @@
 
 use crate::ui::sf::sf;
 use gpui_kit::{
-    component::{ActiveTheme, Icon, Sizable, h_flex, v_flex, input::Input},
+    component::{
+        ActiveTheme, Icon, Sizable, h_flex, v_flex,
+        input::Input,
+        tab::{Tab as TabItem, TabBar},
+    },
     prelude::FluentBuilder,
     *,
 };
@@ -98,68 +102,52 @@ impl Kojiro {
             return None; // a lone tab is just the editor
         }
         let t = cx.theme().clone();
-        let tabs = self.tabs.iter().enumerate().map(|(i, tab)| {
-            let active = i == self.tab;
-            let (icon, title): (Icon, String) = match tab {
-                Tab::Draft => (sf("plus"), "New chat".into()),
-                Tab::Search => (sf("magnifyingglass"), "Search".into()),
-                Tab::Chat(id) => (
-                    sf("bubble.left"),
-                    self.chats.iter().find(|c| c.id == *id).map_or("Chat".into(), |c| c.title.clone()),
-                ),
-            };
-            h_flex()
-                .id(("tab", i))
-                .group("tab")
-                .relative()
-                .max_w(px(220.))
-                .pl_3()
-                .pr_1()
-                .gap_2()
-                .items_center()
-                .text_size(px(self.set.layout.ui_size))
-                .cursor_pointer()
-                .h(px(28.))
-                .mb(px(5.))
-                .rounded_md()
-                .when(active, |d| d.bg(t.colors.muted))
-                .text_color(if active { t.colors.foreground } else { t.colors.muted_foreground })
-                .hover(|s| s.bg(t.colors.muted.opacity(0.6)).text_color(t.colors.foreground))
-                .when(!matches!(tab, Tab::Chat(_)), |d| d.child(icon.with_size(px(14.))))
-                .child(div().flex_1().min_w_0().truncate().child(title))
-                .child(
-                    // Centred in a square box: as a bare block the icon sat on the text line's
-                    // bottom edge, off the title.
-                    div()
-                        .id(("tab-x", i))
-                        .size(px(20.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_sm()
-                        .invisible()
-                        .group_hover("tab", |s| s.visible())
-                        .hover(|s| s.bg(t.colors.muted))
-                        .child(Icon::new(sf("xmark")).with_size(px(15.)))
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            cx.stop_propagation();
-                            v.close_tab(i, cx)
-                        })),
-                )
-                .on_click(cx.listener(move |v, _, _, cx| v.activate_ix(i, cx)))
-        });
-        Some(h_flex()
-            .id("tab-bar")
-            .h_full()
-            .flex_1()
-            .min_w_0()
-            .items_end()
-            .gap_0p5()
-            .px_2()
-            .overflow_x_scroll()
-            .children(tabs)
-            .child(div().flex_1()))
+        let me = cx.entity().downgrade();
+        let tabs: Vec<TabItem> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                let (icon, title): (Option<Icon>, String) = match tab {
+                    Tab::Draft => (Some(sf("plus")), "New chat".into()),
+                    Tab::Search => (Some(sf("magnifyingglass")), "Search".into()),
+                    Tab::Chat(id) => (None, self.chats.iter().find(|c| c.id == *id).map_or("Chat".into(), |c| c.title.clone())),
+                };
+                let me = me.clone();
+                // Centred in a square box: as a bare block the icon sat on the text line's bottom edge.
+                let close = div()
+                    .id(("tab-x", i))
+                    .size(px(18.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .text_color(t.colors.muted_foreground)
+                    .hover(|s| s.bg(t.colors.muted).text_color(t.colors.foreground))
+                    .child(Icon::new(sf("xmark")).with_size(px(13.)))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        me.update(cx, |v, cx| v.close_tab(i, cx)).ok();
+                    });
+                let label = div().max_w(px(180.)).truncate().text_size(px(self.set.layout.ui_size)).child(title);
+                let tab = TabItem::new().child(label).suffix(close);
+                match icon {
+                    Some(icon) => tab.icon(icon),
+                    None => tab,
+                }
+            })
+            .collect();
+        // gpui-kit's tab bar: pills, the selected one raised, scrolling when they overflow.
+        let me = cx.entity().downgrade();
+        Some(
+            div().id("tab-strip").h_full().flex_1().min_w_0().flex().items_end().px_2().pb(px(4.)).child(
+                TabBar::new("tab-bar").pill().small().selected_index(self.tab).children(tabs).on_click(move |ix, _, cx| {
+                    let ix = *ix;
+                    me.update(cx, |v, cx| v.activate_ix(ix, cx)).ok();
+                }),
+            ),
+        )
     }
 
     /// Full-text search over every chat, results grouped per chat with matching snippets.
