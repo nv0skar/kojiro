@@ -93,6 +93,8 @@ fn ios(root: &Path, args: &[String]) -> Result<()> {
 	<key>UILaunchScreen</key><dict/>
 	<key>UIApplicationSupportsIndirectInputEvents</key><true/>
 	<key>UIStatusBarStyle</key><string>UIStatusBarStyleLightContent</string>
+	<key>UIViewControllerBasedStatusBarAppearance</key><false/>
+	<key>UIUserInterfaceStyle</key><string>Dark</string>
 	<key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
 	<key>UISupportedInterfaceOrientations~ipad</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationPortraitUpsideDown</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
 	<key>NSMicrophoneUsageDescription</key><string>Kojiro listens while you dictate a message.</string>
