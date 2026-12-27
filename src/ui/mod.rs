@@ -2574,6 +2574,10 @@ impl Render for Kojiro {
                         // The conversation, the chat list sliding over it from the left.
                         form::Screen::Chat => {
                             let (f, panel_w) = (self.drawer_now(window), width * 0.86);
+                            // The open list takes the screen: the prompt lets go (and the keyboard goes).
+                            if f > 0. && self.input.focus_handle(cx).is_focused(window) {
+                                window.focus(&self.focus, cx);
+                            }
                             let drawer = (f > 0.).then(|| {
                                 let panel = div().absolute().top_0().bottom_0().left(px(-panel_w * (1. - f))).w(px(panel_w)).bg(theme.colors.background)
                                     .border_r_1().border_color(hsla(0., 0., 1., 0.06))
