@@ -84,7 +84,12 @@ kojiro rm picard --msg 3f2a
 | `agent --set option=value` | set an option (a choice's id or name, or true/false) |
 | `bridge [-l 127.0.0.1:7777] [-t <token>] [--sandbox] [--cwd <dir>] -- <agent command>` | serve a stdio ACP agent over WebSocket, one agent process per connection |
 
-`bridge` requires a token (`-t` or `KOJIRO_BRIDGE_TOKEN`) when listening beyond loopback.
+`bridge -l` takes a port (`7777`, `:7777`: loopback), an address (`0.0.0.0` for every interface, or the machine's LAN IP; port 7777), or address:port (`localhost:7777`, `192.168.1.10:9000`, `[::]:7777`). It prints the URL other devices use; on `0.0.0.0` that's the LAN address. Listening beyond loopback requires a token (`-t` or `KOJIRO_BRIDGE_TOKEN`), which clients send as `Authorization: Bearer <token>` or `?token=`.
+
+```sh
+kojiro bridge -l 0.0.0.0 -t "$(openssl rand -hex 16)" -- claude-agent-acp
+# kojiro bridge: claude-agent-acp on ws://192.168.1.10:7777
+```
 
 ## Claude Code
 

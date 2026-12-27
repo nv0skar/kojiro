@@ -59,14 +59,48 @@ pub struct BridgeConfig {
     pub sandbox: bool,
 }
 
+/// The bridge's default port.
+pub const PORT: u16 = 7777;
+
+/// `--listen` as people write it: `7777` or `:7777` (loopback), `0.0.0.0` or a LAN address (default
+/// port), `localhost:7777` (resolved), `192.168.1.10:7777`, `[::]:7777`.
+pub fn listen_addr(s: &str) -> std::result::Result<SocketAddr, String> {
+    use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+    let s = s.trim();
+    if let Ok(port) = s.trim_start_matches(':').parse::<u16>() {
+        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+    }
+    if let Ok(ip) = s.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, PORT));
+    }
+    if let Ok(addr) = s.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    let with_port = if s.contains(':') { s.to_string() } else { format!("{s}:{PORT}") };
+    // `localhost` resolves to ::1 and 127.0.0.1: IPv4 first, which every client reaches.
+    let addrs: Vec<SocketAddr> = with_port.to_socket_addrs().map_err(|e| format!("{s}: {e} (expected a port, an address, or address:port)"))?.collect();
+    addrs.iter().find(|a| a.is_ipv4()).or(addrs.first()).copied().ok_or_else(|| format!("{s} resolves to no address"))
+}
+
+/// The URL other devices use to reach `listen`: the machine's LAN address when it listens on
+/// every interface (no packet is sent to find it).
+fn reachable(listen: SocketAddr) -> String {
+    let ip = if listen.ip().is_unspecified() {
+        std::net::UdpSocket::bind("0.0.0.0:0").and_then(|u| u.connect("192.0.2.1:9").and_then(|_| u.local_addr())).map_or(listen.ip(), |a| a.ip())
+    } else {
+        listen.ip()
+    };
+    format!("ws://{}", SocketAddr::new(ip, listen.port()))
+}
+
 /// Serve `config.command` over WebSocket until the process is stopped.
 pub async fn bridge(config: BridgeConfig) -> Result<()> {
     if config.token.is_none() && !config.listen.ip().is_loopback() {
-        bail!("refusing to expose an agent on {} without --token", config.listen);
+        bail!("refusing to expose an agent on {} without a token: pass --token <secret> or set KOJIRO_BRIDGE_TOKEN", config.listen);
     }
-    let listener = TcpListener::bind(config.listen).await?;
+    let listener = TcpListener::bind(config.listen).await.with_context(|| format!("listening on {}", config.listen))?;
     let config = std::sync::Arc::new(config);
-    eprintln!("kojiro bridge: {} on ws://{}", config.command, config.listen);
+    eprintln!("kojiro bridge: {} on {}", config.command, reachable(config.listen));
     loop {
         let (tcp, peer) = listener.accept().await?;
         let config = config.clone();
@@ -82,6 +116,22 @@ fn authorized(req: &Request, token: &str) -> bool {
     let bearer = req.headers().get("authorization").and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer "));
     let query = req.uri().query().into_iter().flat_map(|q| q.split('&')).find_map(|kv| kv.strip_prefix("token="));
     bearer == Some(token) || query == Some(token)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn listen_as_people_write_it() {
+        let p = |s| super::listen_addr(s).map(|a| a.to_string());
+        assert_eq!(p("7790").unwrap(), "127.0.0.1:7790");
+        assert_eq!(p(":7790").unwrap(), "127.0.0.1:7790");
+        assert_eq!(p("0.0.0.0").unwrap(), "0.0.0.0:7777");
+        assert_eq!(p("192.168.1.10:9000").unwrap(), "192.168.1.10:9000");
+        assert_eq!(p("[::]:7790").unwrap(), "[::]:7790");
+        assert_eq!(p("::").unwrap(), "[::]:7777");
+        assert_eq!(p("localhost:7790").unwrap(), "127.0.0.1:7790");
+        assert!(p("not a host").is_err());
+    }
 }
 
 async fn serve(tcp: tokio::net::TcpStream, config: &BridgeConfig) -> Result<()> {

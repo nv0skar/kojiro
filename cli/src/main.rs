@@ -187,8 +187,9 @@ enum Cmd {
     },
     /// Serve a stdio ACP agent over WebSocket (one agent process per connection)
     Bridge {
-        /// Address to listen on
-        #[arg(short, long, default_value = "127.0.0.1:7777")]
+        /// Where to listen: a port (`7777`, loopback), an address (`0.0.0.0`, the LAN IP; port 7777),
+        /// or address:port (`localhost:7777`, `[::]:7777`)
+        #[arg(short, long, default_value = "127.0.0.1:7777", value_parser = kojiro_commons::ws::listen_addr)]
         listen: SocketAddr,
         /// Required bearer token (mandatory when listening beyond loopback)
         #[arg(short, long, env = "KOJIRO_BRIDGE_TOKEN")]
