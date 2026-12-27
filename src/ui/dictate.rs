@@ -31,7 +31,7 @@ impl Recorder {
         let host = cpal::default_host();
         let dev = host.default_input_device().context("no microphone")?;
         let supported = dev.default_input_config().context("the microphone has no default format")?;
-        let (rate, channels) = (supported.sample_rate(), supported.channels() as usize);
+        let (rate, channels) = (supported.sample_rate().0, supported.channels() as usize);
         let buf: Arc<Mutex<Vec<f32>>> = Arc::default();
         let config = supported.config();
         let stream = match supported.sample_format() {
@@ -59,7 +59,7 @@ where
     f32: FromSample<T>,
 {
     Ok(dev.build_input_stream(
-        config,
+        &config,
         move |data: &[T], _: &cpal::InputCallbackInfo| buf.lock().unwrap().extend(data.iter().map(|s| s.to_sample::<f32>())),
         |e| eprintln!("dictation: {e}"),
         None,
