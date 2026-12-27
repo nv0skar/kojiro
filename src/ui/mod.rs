@@ -22,6 +22,7 @@ mod dictate;
 pub use dictate::transcribe;
 
 use crate::ui::sf::sf;
+use gpui_universal::{agent, chat};
 use tabs::Tab;
 
 use std::sync::LazyLock;
@@ -41,7 +42,7 @@ use gpui_kit::{
     },
     *,
 };
-use gpui_kit::{base::{ElementExt as _, Selectable}, prelude::FluentBuilder};
+use gpui_kit::{base::Selectable, prelude::FluentBuilder};
 use uuid::Uuid;
 
 use crate::{
@@ -97,33 +98,14 @@ struct Row {
     cuts: Vec<usize>,
 }
 
-/// Where a reply's text is cut for its steps: the offsets steps were issued at, inside the text
-/// (on character boundaries), in order.
-fn cuts_of(text: &str, steps: &[crate::store::Step]) -> Vec<usize> {
-    let mut v: Vec<usize> = steps.iter().map(|s| s.at).filter(|a| *a > 0 && *a < text.len()).map(|a| boundary(text, a)).collect();
-    v.sort_unstable();
-    v.dedup();
-    v
+/// A saved step as gpui_universal's agent step.
+fn step_of(s: &crate::store::Step) -> agent::Step {
+    agent::Step { id: s.id.clone().into(), kind: s.kind.clone().into(), title: s.title.clone().into(), status: agent::Status::parse(&s.status), input: s.input.clone(), output: s.output.clone(), path: s.path.clone(), at: s.at }
 }
 
-/// `a`, or the character boundary just before it.
-fn boundary(text: &str, mut a: usize) -> usize {
-    while a > 0 && !text.is_char_boundary(a) {
-        a -= 1;
-    }
-    a
-}
-
-/// `text` cut at `cuts`: the pieces between them.
-fn pieces<'a>(text: &'a str, cuts: &[usize]) -> Vec<&'a str> {
-    let mut out = vec![];
-    let mut from = 0;
-    for &c in cuts {
-        out.push(&text[from..c]);
-        from = c;
-    }
-    out.push(&text[from..]);
-    out
+/// A saved plan entry as gpui_universal's.
+fn plan_of(p: &crate::store::PlanItem) -> agent::PlanItem {
+    agent::PlanItem { text: p.text.clone().into(), status: agent::Status::parse(&p.status) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -162,25 +144,15 @@ struct CmdOut {
     show_raw: bool,
 }
 
-/// A step's highlighted input and output.
-type StepTexts = (Entity<TextViewState>, Entity<TextViewState>);
-
 struct Live {
     chat: Uuid,
+    /// The piece streaming now, and the finished ones before it (cut where steps were issued).
     text: Entity<TextViewState>,
-    buf: String,
-    files: Vec<Attachment>,
-    /// Reasoning stream, and what the agent does (steps) and plans, shown live above the answer.
-    thought: String,
-    steps: Vec<crate::store::Step>,
-    plan: Vec<crate::store::PlanItem>,
-    refs: Vec<crate::store::Ref>,
-    /// The text before the latest step, in finished pieces (cut where steps were issued), and
-    /// where the piece streaming into `text` starts.
     frozen: Vec<Entity<TextViewState>>,
-    cuts: Vec<usize>,
-    seg_start: usize,
-    started: std::time::Instant,
+    files: Vec<Attachment>,
+    refs: Vec<crate::store::Ref>,
+    /// The reply's text, reasoning, steps and plan as they stream (gpui_universal's).
+    stream: agent::Stream,
 }
 
 pub struct Kojiro {
@@ -235,11 +207,8 @@ pub struct Kojiro {
     show_thought: bool,
     /// Saved replies whose reasoning is expanded.
     open_thoughts: std::collections::HashSet<Uuid>,
-    /// Saved replies whose steps are listed, and steps opened to their input and output.
-    open_steps: std::collections::HashSet<Uuid>,
-    open_step: std::collections::HashSet<String>,
-    /// Highlighted input and output of the open steps, by step key.
-    step_text: std::cell::RefCell<std::collections::HashMap<String, StepTexts>>,
+    /// Which step groups and steps are unfolded, and their highlighted texts.
+    fold: std::cell::RefCell<agent::Fold>,
     /// The active provider's agent (when it is one; the kernel holds the connection) and its state.
     acp: Option<Agent>,
     /// Slash-command popup state.
@@ -257,9 +226,6 @@ pub struct Kojiro {
     screen: form::Screen,
     /// Phone: the chat list drawer (gpui_universal's: follows the finger, springs where thrown).
     drawer: gpui_universal::touch::Drawer,
-    /// Phone: a press held on a message (its menu opens after a moment): message, where, press.
-    msg_hold: Option<(Uuid, Point<Pixels>, u64)>,
-    msg_presses: u64,
     /// In-window settings for touch form factors.
     settings_view: Option<Entity<settings::SettingsView>>,
     /// Output of the last slash command (shown in the side pane, not saved into the chat).
@@ -348,7 +314,7 @@ pub fn apply_theme(set: &Settings, cx: &mut App) {
 
 
 /// Frosted glass, liquid glass and the title-bar drag region: gpui_universal's.
-pub(crate) use gpui_universal::effects::{glass, liquid, titlebar};
+pub(crate) use gpui_universal::effects::{liquid, titlebar};
 
 /// `\( \)` / `\[ \]` (common in model output and the archive) → `$ $` / `$$ $$`, which the math plugins render.
 pub(crate) fn tex(md: &str) -> String {
@@ -486,9 +452,7 @@ impl Kojiro {
             effort: None,
             show_thought: true,
             open_thoughts: Default::default(),
-            open_steps: Default::default(),
-            open_step: Default::default(),
-            step_text: Default::default(),
+            fold: Default::default(),
             ctx: None,
             preview: Default::default(),
             cmd_out: None,
@@ -498,8 +462,6 @@ impl Kojiro {
             // Phones open on the conversation (the list is a drawer), like the Claude app.
             screen: form::Screen::Chat,
             drawer: gpui_universal::touch::Drawer::new(),
-            msg_hold: None,
-            msg_presses: 0,
             settings_view: None,
             acp: None,
             slash: Default::default(),
@@ -808,8 +770,8 @@ impl Kojiro {
         self.rows = thread
             .into_iter()
             .map(|msg| {
-                let cuts = if msg.role == Role::Assistant { cuts_of(&msg.text, &msg.steps) } else { vec![] };
-                let segs = if cuts.is_empty() { vec![] } else { pieces(&msg.text, &cuts).into_iter().map(|p| cx.new(|cx| TextViewState::markdown(&tex(p), cx))).collect() };
+                let cuts = if msg.role == Role::Assistant { agent::cuts(&msg.text, msg.steps.iter().map(|s| s.at)) } else { vec![] };
+                let segs = if cuts.is_empty() { vec![] } else { agent::pieces(&msg.text, &cuts).into_iter().map(|p| cx.new(|cx| TextViewState::markdown(&tex(p), cx))).collect() };
                 Row { text: cx.new(|cx| TextViewState::markdown(&tex(&msg.text), cx)), msg, segs, cuts }
             })
             .collect();
@@ -867,25 +829,13 @@ impl Kojiro {
     /// Shows a turn of `chat` streaming, starting from what it produced so far.
     fn start_live(&mut self, chat: Uuid, p: Partial, cx: &mut Context<Self>) {
         // Picked up mid-turn: the text so far in pieces where its steps were issued.
-        let cuts = cuts_of(&p.text, &p.steps);
-        let mut parts: Vec<String> = pieces(&p.text, &cuts).into_iter().map(String::from).collect();
-        let tail = parts.pop().unwrap_or_default();
-        let frozen = parts.iter().map(|x| cx.new(|cx| TextViewState::markdown(&tex(x), cx))).collect();
-        let seg_start = cuts.last().copied().unwrap_or(0);
-        let text = cx.new(|cx| TextViewState::markdown(&tex(&tail), cx));
-        self.live = Some(Live { chat, text, buf: p.text, files: vec![], thought: p.thought, steps: p.steps, plan: p.plan, refs: p.refs, frozen, cuts, seg_start, started: std::time::Instant::now() });
+        let stream = agent::Stream::resume(p.text, p.steps.iter().map(step_of).collect(), p.thought, p.plan.iter().map(plan_of).collect());
+        let frozen = stream.pieces().into_iter().map(|x| cx.new(|cx| TextViewState::markdown(&tex(x), cx))).collect();
+        let text = cx.new(|cx| TextViewState::markdown(&tex(stream.tail()), cx));
+        self.live = Some(Live { chat, text, frozen, files: vec![], refs: p.refs, stream });
         self.scroller.update(cx, |s, cx| { s.append(1, cx); });
-        cx.spawn(async move |this, cx| {
-            // Re-render once a second so the "Thinking · Ns" timer advances during silent phases.
-            loop {
-                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
-                let alive = this.update(cx, |v, cx| { cx.notify(); v.live.is_some() }).unwrap_or(false);
-                if !alive {
-                    break;
-                }
-            }
-        })
-        .detach();
+        // Re-render once a second so the "Thinking · Ns" timer advances during silent phases.
+        agent::tick_while(cx, std::time::Duration::from_secs(1), |v| v.live.is_some());
         cx.notify();
     }
 
@@ -915,32 +865,33 @@ impl Kojiro {
             Ev::Usage { .. } | Ev::Tokens(_) => {}
             Ev::Delta(t) => {
                 // Backslash delimiters can straddle chunks: re-normalise the buffer only when one may be involved.
-                let full = t.contains('\\') || live.buf.ends_with('\\');
-                live.buf.push_str(&t);
-                let buf = live.buf[live.seg_start..].to_string();
+                let full = t.contains('\\') || live.stream.buf.ends_with('\\');
+                live.stream.apply(agent::StreamEvent::Delta(t.clone()));
+                let buf = live.stream.tail().to_string();
                 live.text.update(cx, |s, cx| if full { s.set_text(&tex(&buf), cx) } else { s.push_str(&t, cx) });
                 let n = self.rows.len();
                 self.scroller.update(cx, |s, cx| { s.remeasure_items(n..n + 1, cx); });
             }
             Ev::File(f) => live.files.push(f),
-            Ev::Thought(t) => live.thought.push_str(&t),
+            Ev::Thought(t) => {
+                live.stream.apply(agent::StreamEvent::Thought(t));
+            }
             Ev::Step(s) => {
                 // A new step after some text: that text is a finished piece; what follows streams
                 // into a new one, below the step.
-                let at = live.buf.len();
-                if !live.steps.iter().any(|x| x.id == s.id) && at > live.seg_start {
+                if live.stream.apply(agent::StreamEvent::Step(step_of(&s))) == agent::Change::Cut {
                     let fresh = cx.new(|cx| TextViewState::markdown("", cx));
                     live.frozen.push(std::mem::replace(&mut live.text, fresh));
-                    live.cuts.push(at);
-                    live.seg_start = at;
                 }
-                crate::store::Step::upsert_at(&mut live.steps, s, at)
             }
-            Ev::Plan(p) => live.plan = p,
+            Ev::Plan(p) => {
+                live.stream.apply(agent::StreamEvent::Plan(p.iter().map(plan_of).collect()));
+            }
             Ev::Refs(r) => live.refs = r,
             Ev::Done(r) => {
                 // The kernel appends the reply (with any error) and saves it; its `Changed` follows.
-                let Live { chat, mut buf, files, .. } = self.live.take().expect("live");
+                let Live { chat, stream, files, .. } = self.live.take().expect("live");
+                let mut buf = stream.buf;
                 if let Err(e) = r {
                     buf += &format!("\n\n> **Error:** {e:#}");
                 }
@@ -983,19 +934,7 @@ impl Kojiro {
                 Ok(r) => {
                     self.recording = Some(r);
                     // Tick the elapsed time while it records.
-                    cx.spawn(async move |this, cx| {
-                        loop {
-                            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-                            let going = this.update(cx, |v, cx| {
-                                cx.notify();
-                                v.recording.is_some()
-                            });
-                            if !going.unwrap_or(false) {
-                                break;
-                            }
-                        }
-                    })
-                    .detach();
+                    agent::tick_while(cx, std::time::Duration::from_millis(500), |v| v.recording.is_some());
                 }
                 Err(e) => self.flash(format!("{e:#}"), cx),
             }
@@ -1036,121 +975,15 @@ impl Kojiro {
         .detach();
     }
 
-    /// What an agent did for a reply: its plan, then its steps (an icon for the kind, the title,
-    /// the status); a step opens to its input and output. Saved replies start folded to one line.
-    /// `row`: the message it belongs to (re-measured when a step opens); `key`: the group's own id.
-    fn steps_view(&self, row: Uuid, key: Uuid, steps: &[crate::store::Step], plan: &[crate::store::PlanItem], live: bool, cx: &mut Context<Self>) -> AnyElement {
-        let t = cx.theme().clone();
-        let open = live || self.open_steps.contains(&key);
-        let failed = steps.iter().filter(|s| s.status == "failed").count();
-        let icon = |kind: &str| sf(match kind {
-            "execute" => "terminal",
-            "read" => "doc.text",
-            "edit" => "pencil",
-            "delete" => "trash",
-            "move" => "arrow.right",
-            "search" => "magnifyingglass",
-            "think" => "brain",
-            "fetch" => "globe",
-            "agent" => "person.2",
-            _ => "gearshape",
-        });
-        let remeasure = move |v: &mut Self, cx: &mut Context<Self>| {
-            if let Some(ix) = v.rows.iter().position(|r| r.msg.id == row) {
-                v.scroller.update(cx, |s, cx| s.remeasure_items(ix..ix + 1, cx));
-            }
-            cx.notify();
-        };
-        let header = (!live).then(|| {
-            h_flex().id(SharedString::from(format!("steps-{key}"))).gap_1().items_center().cursor_pointer().text_size(px(12.)).text_color(t.colors.muted_foreground)
-                .child(Icon::new(if open { sf("chevron.down") } else { sf("chevron.right") }).with_size(px(15.)))
-                .child(format!("{} step{}{}", steps.len(), if steps.len() == 1 { "" } else { "s" }, if failed > 0 { format!(" · {failed} failed") } else { String::new() }))
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    if !v.open_steps.remove(&key) {
-                        v.open_steps.insert(key);
-                    }
-                    remeasure(v, cx)
-                }))
-        });
-        let plan_rows = plan.iter().map(|p| {
-            let (mark, color) = match p.status.as_str() {
-                "completed" => ("☑", t.colors.success),
-                "in_progress" => ("◐", t.colors.primary),
-                _ => ("☐", t.colors.muted_foreground),
-            };
-            h_flex().gap_2().text_size(px(12.)).child(div().text_color(color).child(mark)).child(div().text_color(t.colors.foreground.opacity(0.8)).child(p.text.clone()))
-        });
-        let step_rows = steps.iter().map(|s| {
-            let k = format!("{key}:{}", s.id);
-            let expanded = self.open_step.contains(&k);
-            let (status_icon, color) = match s.status.as_str() {
-                "completed" => ("checkmark", t.colors.success),
-                "failed" => ("xmark", t.colors.danger),
-                _ => ("ellipsis", t.colors.primary),
-            };
-            let block = |label: &'static str, text: &Entity<TextViewState>| {
-                v_flex().gap_0p5().child(div().text_size(px(10.5)).text_color(t.colors.muted_foreground).child(label))
-                    .child(div().text_size(px(11.5)).max_h(px(320.)).overflow_hidden().child(TextView::new(text).selectable(true)))
-            };
-            // Highlighted as fenced code, built when the step opens (and again as a live one grows).
-            let texts = expanded.then(|| {
-                let (input, output) = s.fenced();
-                let mut cache = self.step_text.borrow_mut();
-                let fresh = |md: &str, cx: &mut Context<Self>| cx.new(|cx| TextViewState::markdown(md, cx));
-                let e = cache.entry(k.clone()).or_insert_with(|| (fresh(&input, cx), fresh(&output, cx)));
-                if live {
-                    e.0.update(cx, |st, cx| st.set_text(&input, cx));
-                    e.1.update(cx, |st, cx| st.set_text(&output, cx));
-                }
-                e.clone()
-            });
-            let k2 = k.clone();
-            v_flex()
-                .child(
-                    h_flex().id(SharedString::from(format!("step-{k}"))).gap_2().items_center().py(px(3.)).cursor_pointer().text_size(px(12.5))
-                        .child(Icon::new(icon(&s.kind)).with_size(px(14.)).text_color(t.colors.muted_foreground))
-                        .child(div().flex_1().min_w_0().truncate().text_color(t.colors.foreground.opacity(0.85)).child(s.title.clone()))
-                        .child(Icon::new(sf(status_icon)).with_size(px(12.)).text_color(color))
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            if !v.open_step.remove(&k2) {
-                                v.open_step.insert(k2.clone());
-                            }
-                            remeasure(v, cx)
-                        })),
-                )
-                .when(expanded, |d| {
-                    d.child(v_flex().pl(px(22.)).pb_1().gap_1()
-                        .when(!s.path.is_empty(), |d| d.child(div().text_size(px(11.)).text_color(t.colors.muted_foreground).child(s.path.clone())))
-                        .when_some(texts.clone().filter(|_| !s.input.trim().is_empty()), |d, (i, _)| d.child(block("Input", &i)))
-                        .when_some(texts.clone().filter(|_| !s.output.trim().is_empty()), |d, (_, o)| d.child(block("Output", &o))))
-                })
-        });
-        v_flex()
-            .gap_0p5()
-            .children(header)
-            .when(open, |d| {
-                d.child(v_flex().pl(px(if live { 0. } else { 8. })).ml(px(if live { 0. } else { 5. })).when(!live, |d| d.border_l_1().border_color(t.colors.border)).gap_0p5()
-                    .children(plan_rows)
-                    .children(step_rows))
-            })
-            .into_any_element()
-    }
-
-    /// Phone: a press held on a message opens its menu (a move first means a scroll).
-    fn press_msg(&mut self, id: Uuid, user: bool, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        self.msg_presses += 1;
-        let press = self.msg_presses;
-        self.msg_hold = Some((id, at, press));
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(450)).await;
-            this.update_in(cx, |v, window, cx| {
-                if v.msg_hold.take_if(|h| h.2 == press).is_some() {
-                    v.show_msg_menu(id, user, at, window, cx);
-                }
-            })
-            .ok();
+    /// What an agent did for a reply: its plan, then its steps (gpui_universal's view); saved
+    /// replies start folded to one line. `key`: the group's own id.
+    fn steps_view(&self, key: Uuid, steps: &[agent::Step], plan: &[agent::PlanItem], live: bool, cx: &mut Context<Self>) -> AnyElement {
+        let group = agent::StepGroup { key: key.to_string().into(), steps, plan, live };
+        // A step opening changes its row's height: re-measure the thread's rows.
+        agent::steps_view(&mut self.fold.borrow_mut(), group, cx, |v| v.fold.get_mut(), |v, cx| {
+            let n = v.rows.len() + v.live.is_some() as usize;
+            v.scroller.update(cx, |s, cx| s.remeasure_items(0..n, cx));
         })
-        .detach();
     }
 
     /// The text selected in message `id` (its Markdown when the selection maps back to it).
@@ -1176,6 +1009,7 @@ impl Kojiro {
             m = m.menu("Reply", a("reply"));
         }
         m.menu("Copy message", a("copy"))
+            .menu("Copy as plain text", a("copy-plain"))
             .menu(if user { "Edit as a new branch" } else { "Retry as a new branch" }, a(if user { "edit" } else { "retry" }))
             .separator()
             .menu("Branch from here", a("branch"))
@@ -1188,6 +1022,7 @@ impl Kojiro {
         let Some(m) = self.chat().and_then(|c| c.get(id)).cloned() else { return };
         match a.op.as_ref() {
             "copy" => cx.write_to_clipboard(ClipboardItem::new_string(m.text.clone())),
+            "copy-plain" => cx.write_to_clipboard(ClipboardItem::new_string(plain(&m.text))),
             "copy-sel" => {
                 if let Some(q) = self.menu_quote.clone() {
                     cx.write_to_clipboard(ClipboardItem::new_string(q));
@@ -1319,29 +1154,13 @@ impl Kojiro {
 
     /// Outline of the current branch: your prompts, with the headings of each reply under them.
     fn outline(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = cx.theme().clone();
-        let mut items: Vec<(usize, bool, String)> = vec![];
-        for (i, r) in self.rows.iter().enumerate() {
-            if r.msg.role == Role::User {
-                items.push((i, false, plain(&r.msg.text).lines().next().unwrap_or_default().chars().take(90).collect()));
-            } else {
-                let mut fence = false;
-                for l in r.msg.text.lines() {
-                    if l.trim_start().starts_with("```") { fence = !fence; }
-                    if !fence && let Some(h) = l.strip_prefix('#') {
-                        items.push((i, true, h.trim_start_matches('#').trim().to_string()));
-                    }
-                }
-            }
-        }
-        div().id("outline").size_full().overflow_y_scroll().py_1().text_size(px(12.5)).children(items.into_iter().enumerate().map(|(n, (i, sub, label))| {
-            h_flex().id(("ol", n)).mx_1().px_2().py(px(3.)).gap_1p5().rounded_md().cursor_pointer()
-                .when(sub, |d| d.pl(px(22.)).text_color(t.colors.muted_foreground))
-                .hover(|s| s.bg(t.colors.sidebar_accent))
-                .child(sf(if sub { "number" } else { "text.bubble" }).with_size(px(12.)).text_color(t.colors.muted_foreground))
-                .child(div().min_w_0().truncate().child(label))
-                .on_click(cx.listener(move |v, _, _, cx| { v.scroller.update(cx, |s, cx| { s.scroll_to_item(i, cx); }); }))
-        })).into_any_element()
+        // Prompts by their plain text (its start), replies by their Markdown headings.
+        let texts: Vec<(bool, String)> = self.rows.iter().map(|r| if r.msg.role == Role::User { (true, plain(&r.msg.text)) } else { (false, r.msg.text.clone()) }).collect();
+        let items = chat::outline_items(&texts.iter().map(|(p, t)| (*p, t.as_str())).collect::<Vec<_>>());
+        let me = cx.entity().downgrade();
+        chat::outline(items, cx, move |row, _, cx| {
+            me.update(cx, |v, cx| v.scroller.update(cx, |s, cx| { s.scroll_to_item(row, cx); })).ok();
+        })
     }
 
     /// Views the right panel can show right now, in switcher order.
@@ -1716,31 +1535,30 @@ impl Kojiro {
         let Some(row) = self.rows.get(ix) else {
             // streaming row
             let Some(l) = self.live.as_ref() else { return div().into_any_element() };
-            let secs = l.started.elapsed().as_secs();
-            let label = if l.buf.is_empty() { format!("Thinking · {secs}s") } else { format!("Thought for {secs}s") };
+            let st = &l.stream;
+            let label = st.label();
             let open = self.show_thought;
             // Tail of the reasoning so the block stays cheap to lay out while it grows.
-            let tail: String = { let n = l.thought.chars().count(); l.thought.chars().skip(n.saturating_sub(1200)).collect() };
+            let tail = st.thought_tail(1200);
             // Steps where they were issued: before any text, then after each finished piece.
-            let group = |at: usize| -> Vec<crate::store::Step> { l.steps.iter().filter(|s| s.at == at).cloned().collect() };
-            let pre = group(0);
-            let steps = (!pre.is_empty() || !l.plan.is_empty()).then(|| self.steps_view(l.chat, l.chat, &pre, &l.plan, true, cx));
-            let mid: Vec<AnyElement> = l.frozen.iter().zip(&l.cuts).enumerate().flat_map(|(k, (seg, &cut))| {
-                let g = group(cut);
+            let pre = st.steps_at(0);
+            let steps = (!pre.is_empty() || !st.plan.is_empty()).then(|| self.steps_view(l.chat, &pre, &st.plan, true, cx));
+            let mid: Vec<AnyElement> = l.frozen.iter().zip(st.cut_offsets()).enumerate().flat_map(|(k, (seg, &cut))| {
+                let g = st.steps_at(cut);
                 let mut v = vec![prose(TextView::new(seg)).into_any_element()];
                 if !g.is_empty() {
-                    v.push(self.steps_view(l.chat, Uuid::new_v5(&l.chat, &k.to_le_bytes()), &g, &[], true, cx));
+                    v.push(self.steps_view(Uuid::new_v5(&l.chat, &k.to_le_bytes()), &g, &[], true, cx));
                 }
                 v
             }).collect();
-            let tail_empty = l.buf.len() <= l.seg_start;
+            let tail_empty = st.buf.len() <= st.seg_start();
             return v_flex()
                 .py_3()
                 .gap_2()
                 .child(
                     h_flex().id("thought-toggle").gap_1().items_center().cursor_pointer().text_size(px(12.)).text_color(theme.colors.muted_foreground)
                         .child(Icon::new(if open { sf("chevron.down") } else { sf("chevron.right") }).with_size(px(15.)))
-                        .child(if l.buf.is_empty() {
+                        .child(if st.thinking() {
                             ShimmerText::new(label).id("thinking").highlight_color(theme.colors.primary).into_any_element()
                         } else {
                             div().child(label).into_any_element()
@@ -1758,67 +1576,18 @@ impl Kojiro {
                 .into_any_element();
         };
         let m = &row.msg;
-        let (id, parent, user, e) = (m.id, m.parent, m.role == Role::User, cx.entity());
+        let (id, parent, user) = (m.id, m.parent, m.role == Role::User);
         let quote = m.reply_to.and_then(|r| self.chat()?.get(r)).map(|q| plain(&q.text));
         let sib = self.chat().map(|c| c.siblings(m)).unwrap_or_default();
         let pos = sib.iter().position(|s| *s == id).unwrap_or(0);
-        let btn = |key: &'static str, icon: Icon, tip: &'static str| {
-            Button::new(SharedString::from(format!("{key}-{id}"))).ghost().with_size(px(24.)).icon(icon).tooltip(tip)
-        };
         let text = m.text.clone();
-        let touch = self.form.touch();
-        let phone_ui = self.form == form::Form::Phone;
-        // Branch switcher: inline under the message, only when there are siblings.
-        let switcher = (sib.len() > 1).then(|| {
-            h_flex().gap_0p5().items_center().text_xs().text_color(theme.colors.muted_foreground)
-                .child(btn("prev", sf("chevron.left"), "Previous branch").on_click(cx.listener(move |v, _, _, cx| { v.update(v.cur.unwrap_or_default(), |c| c.switch(id, -1)); v.rebuild(cx) })))
-                .child(div().font_family(theme.mono_font_family.clone()).child(format!("{}/{}", pos + 1, sib.len())))
-                .child(btn("next", sf("chevron.right"), "Next branch").on_click(cx.listener(move |v, _, _, cx| { v.update(v.cur.unwrap_or_default(), |c| c.switch(id, 1)); v.rebuild(cx) })))
-        });
-        // Actions: a compact glass toolbar at the top-right, shown on hover (always on touch).
-        let plain_text = plain(&text);
-        let toolbar = h_flex().gap_0p5().items_center().px_1().py(px(2.)).text_xs().text_color(theme.colors.muted_foreground)
-            .keep_text_selection("keep-selection")
-            .when(self.set.layout.timestamps, |d| d.child(div().px_1().child(ago(m.created))))
-            .child(btn("copy", sf("doc.on.doc"), "Copy Markdown").on_click({ let t = text.clone(); move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(t.clone())) }))
-            // Select to reply: the toolbar keeps the window's text selection when pressed (any
-            // other press clears it), so Reply finds it: the message's Markdown when the selection
-            // maps back to it, else the selected text.
-            .child(btn("reply", sf("arrowshape.turn.up.left"), "Reply (quotes the selection, if any)").on_click(cx.listener(move |v, _, window, cx| {
-                v.quote = v.selection_in(id, window, cx);
-                v.reply = Some(id);
-                v.input.update(cx, |s, cx| s.focus(window, cx));
-                cx.notify()
-            })))
-            .child(if user {
-                btn("edit", sf("pencil"), "Edit (new branch)").on_click(cx.listener(move |v, _, window, cx| {
-                    let t = text.clone();
-                    v.input.update(cx, |s, cx| s.set_value(t, window, cx));
-                    v.update(v.cur.unwrap_or_default(), |c| c.head = parent);
-                    v.rebuild(cx);
-                }))
-            } else {
-                btn("retry", sf("arrow.clockwise"), "Retry (new branch)").on_click(cx.listener(move |v, _, _, cx| {
-                    v.update(v.cur.unwrap_or_default(), |c| c.head = parent);
-                    v.rebuild(cx);
-                    v.generate(cx);
-                }))
-            })
-            .child(btn("branch", sf("arrow.triangle.branch"), "Branch from here").on_click(cx.listener(move |v, _, w, cx| v.branch_here(id, w, cx))))
-            .child(btn("more", sf("ellipsis"), "More").dropdown_menu(move |m, _, _| {
-                let (a, p) = (e.clone(), plain_text.clone());
-                m.item(PopupMenuItem::new("Fork into new chat").icon(sf("plus.square.on.square")).on_click(move |_, _, cx| a.update(cx, |v, cx| v.fork(id, cx))))
-                    .item(PopupMenuItem::new("Copy as plain text").icon(sf("doc.on.doc")).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(p.clone()))))
-            }));
-        // Its own row under the message (always laid out, shown on hover): it never covers the
-        // text, and showing it doesn't change the row's measured height.
-        let toolbar = if phone_ui {
-            // Phone: no toolbar under each message; a long press opens its menu.
-            div().into_any_element()
-        } else if touch {
-            div().opacity(0.6).child(toolbar).into_any_element()
-        } else {
-            div().h(px(28.)).invisible().group_hover("msg", |s| s.visible()).child(toolbar).into_any_element()
+        let (touch, phone_ui) = (self.form.touch(), self.form == form::Form::Phone);
+        // Calls into the view from the row's chrome.
+        let on = |f: fn(&mut Self, Uuid, Option<Uuid>, &str, &mut Window, &mut Context<Self>)| {
+            let (me, text) = (me.clone(), text.clone());
+            move |w: &mut Window, cx: &mut App| {
+                me.update(cx, |v, cx| f(v, id, parent, &text, w, cx)).ok();
+            }
         };
         // A saved reply's reasoning: collapsed, a click opens it (and re-measures this row).
         let thought = (!user && !m.thought.trim().is_empty()).then(|| {
@@ -1846,11 +1615,13 @@ impl Kojiro {
         // Steps where they were issued: those before the text (and the plan) on top, the others
         // between the pieces of text they came between, the last ones after it.
         let len = m.text.len();
-        let placed = !user && m.steps.iter().any(|s| s.at > 0);
-        let pre: Vec<crate::store::Step> = if placed { m.steps.iter().filter(|s| s.at == 0).cloned().collect() } else { m.steps.clone() };
-        let steps = (!user && (!pre.is_empty() || !m.plan.is_empty())).then(|| self.steps_view(id, id, &pre, &m.plan, false, cx));
-        let after: Vec<crate::store::Step> = if placed { m.steps.iter().filter(|s| s.at >= len).cloned().collect() } else { vec![] };
-        let after = (!after.is_empty()).then(|| self.steps_view(id, Uuid::new_v5(&id, b"after"), &after, &[], false, cx));
+        let all: Vec<agent::Step> = m.steps.iter().map(step_of).collect();
+        let plan: Vec<agent::PlanItem> = m.plan.iter().map(plan_of).collect();
+        let placed = !user && all.iter().any(|s| s.at > 0);
+        let pre: Vec<agent::Step> = if placed { all.iter().filter(|s| s.at == 0).cloned().collect() } else { all.clone() };
+        let steps = (!user && (!pre.is_empty() || !plan.is_empty())).then(|| self.steps_view(id, &pre, &plan, false, cx));
+        let after: Vec<agent::Step> = if placed { all.iter().filter(|s| s.at >= len).cloned().collect() } else { vec![] };
+        let after = (!after.is_empty()).then(|| self.steps_view(Uuid::new_v5(&id, b"after"), &after, &[], false, cx));
         let refs = (!user && !m.refs.is_empty()).then(|| refs_view(id, &m.refs, cx));
         let body = if user {
             div().max_w(relative(0.85)).line_height(relative(f.line_height)).when(self.set.layout.bubbles, |d| d.px_4().py_2p5().rounded_2xl().bg(theme.colors.muted)).text_size(px(f.size))
@@ -1863,62 +1634,75 @@ impl Kojiro {
             for (k, seg) in row.segs.iter().enumerate() {
                 parts.push(prose(TextView::new(seg)).into_any_element());
                 if let Some(&cut) = row.cuts.get(k) {
-                    let g: Vec<crate::store::Step> = m.steps.iter().filter(|s| s.at > 0 && s.at < len && boundary(&m.text, s.at) == cut).cloned().collect();
+                    let g: Vec<agent::Step> = all.iter().filter(|s| s.at > 0 && s.at < len && agent::boundary(&m.text, s.at) == cut).cloned().collect();
                     if !g.is_empty() {
-                        parts.push(self.steps_view(id, Uuid::new_v5(&id, &k.to_le_bytes()), &g, &[], false, cx));
+                        parts.push(self.steps_view(Uuid::new_v5(&id, &k.to_le_bytes()), &g, &[], false, cx));
                     }
                 }
             }
             v_flex().gap_1().children(parts).into_any_element()
         };
         let files = (!m.files.is_empty()).then(|| files_view(SharedString::from(format!("files-{id}")), &m.files, None, cx));
-        let el = v_flex()
-            .id(SharedString::from(format!("msg-{id}")))
-            .group("msg")
-            .relative()
-            .w_full()
-            .pt_2()
-            .gap_0p5()
-            .when(user, |d| d.items_end())
-            .children(quote.map(|q| {
-                h_flex().gap_1().max_w(relative(0.85)).text_xs().text_color(theme.colors.muted_foreground)
-                    .child(sf("arrowshape.turn.up.left").with_size(px(15.))).child(div().truncate().child(q))
-            }))
-            .children(thought)
-            .children(refs)
-            .children(steps)
-            .child(body)
-            .children(after)
-            .children(files)
-            .children(switcher)
-            .child(toolbar)
-            // Right click: the message's menu, with Reply quoting the selection. Captured before
-            // the text sees the press, so the selection is still there.
-            .when(!phone_ui, |d| d.capture_any_mouse_down(cx.listener(move |v, e: &MouseDownEvent, w, cx| {
-                if e.button == MouseButton::Right {
-                    v.show_msg_menu(id, user, e.position, w, cx);
-                    cx.stop_propagation();
-                }
+        let mut msg = chat::Message::new(id.to_string(), user, body)
+            .form(touch, phone_ui)
+            // Messages that just arrived rise and fade in.
+            .fresh(now().saturating_sub(row.msg.created) < 3)
+            .branch(chat::Branch {
+                pos,
+                total: sib.len(),
+                prev: std::rc::Rc::new(on(|v, id, _, _, _, cx| { v.update(v.cur.unwrap_or_default(), |c| c.switch(id, -1)); v.rebuild(cx) })),
+                next: std::rc::Rc::new(on(|v, id, _, _, _, cx| { v.update(v.cur.unwrap_or_default(), |c| c.switch(id, 1)); v.rebuild(cx) })),
+            })
+            .action(chat::Action::new("doc.on.doc", "Copy Markdown", { let t = text.clone(); move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(t.clone())) }))
+            // Select to reply: the toolbar keeps the window's text selection when pressed (any
+            // other press clears it), so Reply finds it: the message's Markdown when the selection
+            // maps back to it, else the selected text.
+            .action(chat::Action::new("arrowshape.turn.up.left", "Reply (quotes the selection, if any)", on(|v, id, _, _, window, cx| {
+                v.quote = v.selection_in(id, window, cx);
+                v.reply = Some(id);
+                v.input.update(cx, |s, cx| s.focus(window, cx));
+                cx.notify()
             })))
-            .when(phone_ui, |d| {
-                d.on_mouse_down(MouseButton::Left, cx.listener(move |v, e: &MouseDownEvent, w, cx| v.press_msg(id, user, e.position, w, cx)))
-                    .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, _| {
-                        if v.msg_hold.is_some_and(|(_, at, _)| (e.position.x - at.x).abs() > px(8.) || (e.position.y - at.y).abs() > px(8.)) {
-                            v.msg_hold = None;
-                        }
-                    }))
-                    .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.msg_hold = None))
+            .action(if user {
+                chat::Action::new("pencil", "Edit (new branch)", on(|v, _, parent, text, window, cx| {
+                    let t = text.to_string();
+                    v.input.update(cx, |s, cx| s.set_value(t, window, cx));
+                    v.update(v.cur.unwrap_or_default(), |c| c.head = parent);
+                    v.rebuild(cx);
+                }))
+            } else {
+                chat::Action::new("arrow.clockwise", "Retry (new branch)", on(|v, _, parent, _, _, cx| {
+                    v.update(v.cur.unwrap_or_default(), |c| c.head = parent);
+                    v.rebuild(cx);
+                    v.generate(cx);
+                }))
+            })
+            .action(chat::Action::new("arrow.triangle.branch", "Branch from here", on(|v, id, _, _, w, cx| v.branch_here(id, w, cx))))
+            // More: the message's menu (fork, plain-text copy…) at the pointer.
+            .action(chat::Action::new("ellipsis", "More", on(move |v, id, _, _, w, cx| {
+                let at = w.mouse_position();
+                v.show_msg_menu(id, v.chat().and_then(|c| c.get(id)).is_some_and(|m| m.role == Role::User), at, w, cx)
+            })))
+            // Right click (desktop) or a long press (phone): the message's menu, Reply quoting the selection.
+            .on_menu({
+                let me = me.clone();
+                move |at, w, cx| {
+                    me.update(cx, |v, cx| v.show_msg_menu(id, user, at, w, cx)).ok();
+                }
             });
-        // Messages that just arrived rise and fade in (layout-neutral: relative offset only, so
-        // the scroller's measured heights don't change mid-animation).
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        if now.saturating_sub(row.msg.created) < 3 {
-            el.relative().with_animation(SharedString::from(format!("in-{id}")), Animation::new(std::time::Duration::from_millis(320)).with_easing(ease_out_quint()), |d, t| {
-                d.opacity(t).top(px(14. * (1. - t)))
-            }).into_any_element()
-        } else {
-            el.into_any_element()
+        if self.set.layout.timestamps {
+            msg = msg.stamp(ago(m.created));
         }
+        if let Some(q) = quote {
+            msg = msg.quote(q);
+        }
+        for el in [thought.map(IntoElement::into_any_element), refs, steps].into_iter().flatten() {
+            msg = msg.above(el);
+        }
+        for el in [after, files.map(IntoElement::into_any_element)].into_iter().flatten() {
+            msg = msg.below(el);
+        }
+        msg.into_any_element()
     }
 
     /// claude.ai / Osaurus-style prompt card.
@@ -1939,33 +1723,50 @@ impl Kojiro {
         let bare = |id: &'static str, icon: Icon| Button::new(id).ghost().with_size(px(24.)).icon(icon).text_color(muted);
         let pad = if self.form.touch() { 0.03 } else { self.set.layout.composer_padding.unwrap_or(self.set.layout.padding) };
         let phone = self.form == form::Form::Phone;
-        // One frosted card (chips, attachments, input, tools) floating over the thread; the outer
-        // padding sets its width. Phones: clear the home indicator / bottom inset.
-        let card = v_flex().w_full().p(px(6.)).gap_1().rounded(px(if phone { 24. } else { 18. }));
-        let card = if phone { liquid(card, &t).when(focused, |d| d.border_color(t.colors.primary.opacity(0.45))) } else { glass(card, &t, focused) };
-        div().w_full().px(relative(pad)).pb(px(if self.form.touch() && form::safe_area().bottom == 0. { 22. } else { 10. })).child(card
-            .children(quoted.map(|q| {
-                h_flex().mx_1().gap_2().pl_2().pr_1().py_1().rounded_lg().bg(t.colors.muted.opacity(0.6)).text_xs().text_color(muted)
-                    .child(sf("arrowshape.turn.up.left").with_size(px(15.)).text_color(accent))
-                    .child(div().flex_1().truncate().child(q))
-                    .child(Button::new("unreply").ghost().with_size(px(24.)).icon(sf("xmark")).on_click(cx.listener(|v, _, _, cx| { (v.reply, v.quote) = (None, None); cx.notify() })))
-                    .with_animation("chip-reply", Animation::new(std::time::Duration::from_millis(260)).with_easing(ease_out_quint()), |d, t| d.opacity(t).relative().top(px(-8. * (1. - t))))
+        // The input, with the keys the `/` and `@` popups claim while open.
+        let input = div()
+            // The text area turns ↑ ↓ ⇥ ⎋ into editor actions; claim them while the popup is open.
+            .capture_action(cx.listener(|v, _: &gpui_kit::base::input::MoveUp, w, cx| if !v.mention_key("up", w, cx) && !v.slash_key("up", w, cx) { cx.propagate() }))
+            .capture_action(cx.listener(|v, _: &gpui_kit::base::input::MoveDown, w, cx| if !v.mention_key("down", w, cx) && !v.slash_key("down", w, cx) { cx.propagate() }))
+            .capture_action(cx.listener(|v, _: &gpui_kit::base::input::IndentInline, w, cx| if !v.mention_key("tab", w, cx) && !v.slash_key("tab", w, cx) { cx.propagate() }))
+            .capture_action(cx.listener(|v, _: &gpui_kit::base::input::Escape, w, cx| if !v.mention_key("escape", w, cx) && !v.slash_key("escape", w, cx) { cx.propagate() }))
+            .capture_action(cx.listener(|v, _: &gpui_kit::base::input::Paste, _, cx| {
+                if !v.paste_attachment(cx) {
+                    cx.propagate();
+                }
             }))
-            .children(self.branch.filter(|(c, _)| Some(*c) == self.cur).map(|_| {
+            .child(Textarea::new(&self.input).appearance(false).text_size(px(self.set.fonts.size))
+                .token(|ctx, _, cx| mention::render_token(ctx, cx)).on_token_click(mention::on_token_click(cx.entity().downgrade())));
+        let mut card = chat::Composer::new(input)
+            .focused(focused)
+            .phone(phone)
+            .send(if busy { chat::Send::Busy } else if empty { chat::Send::Idle } else { chat::Send::Ready })
+            .on_send({ let e = cx.entity(); move |w, cx| e.update(cx, |v, cx| v.send(w, cx)) })
+            .on_stop({ let e = cx.entity(); move |_, cx| e.update(cx, |v, _| v.stop()) })
+            .overlay(self.slash_popup(cx))
+            .overlay(self.mention_popup(cx));
+        if let Some(q) = quoted {
+            card = card.chip(chat::chip("unreply", "arrowshape.turn.up.left", q, cx, { let e = cx.entity(); move |_, cx| e.update(cx, |v, cx| { (v.reply, v.quote) = (None, None); cx.notify() }) }));
+        }
+        if self.branch.is_some_and(|(c, _)| Some(c) == self.cur) {
+            card = card.chip(
                 h_flex().mx_1().gap_2().pl_2().pr_1().py_1().rounded_lg().bg(accent.opacity(0.10)).text_xs().text_color(muted)
                     .child(sf("arrow.triangle.branch").with_size(px(15.)).text_color(accent))
                     .child(div().flex_1().child("New branch: your next message continues from here; the other branch stays in the tree"))
                     .child(Button::new("unbranch").ghost().with_size(px(24.)).icon(sf("xmark")).tooltip("Back to where you were").on_click(cx.listener(|v, _, _, cx| v.abandon_branch(cx))))
-                    .with_animation("chip-branch", Animation::new(std::time::Duration::from_millis(260)).with_easing(ease_out_quint()), |d, t| d.opacity(t).relative().top(px(-8. * (1. - t))))
-            }))
-            .children((!self.files.is_empty()).then(|| div().mx_1().child(files_view("pending".into(), &self.files, Some(cx.entity()), cx))))
-            .when(self.files.iter().any(|f| f.is_image()) && self.acp.is_some() && self.acp_state.connected && !self.acp_state.images, |d| {
-                d.child(h_flex().mx_1().gap_1p5().text_xs().text_color(t.colors.warning)
+                    .with_animation("chip-branch", Animation::new(std::time::Duration::from_millis(260)).with_easing(ease_out_quint()), |d, t| d.opacity(t).relative().top(px(-8. * (1. - t)))),
+            );
+        }
+        if !self.files.is_empty() {
+            let warn = (self.files.iter().any(|f| f.is_image()) && self.acp.is_some() && self.acp_state.connected && !self.acp_state.images).then(|| {
+                h_flex().gap_1p5().text_xs().text_color(t.colors.warning)
                     .child(sf("exclamationmark.triangle").with_size(px(13.)))
-                    .child(format!("{} doesn't accept images; they'll be described by name only.", self.acp_state.name)))
-            })
-            .child(h_flex().w_full().gap_2().items_end()
-            .when(phone, |d| d.child(
+                    .child(format!("{} doesn't accept images; they'll be described by name only.", self.acp_state.name))
+            });
+            card = card.attachments(v_flex().gap_1().child(files_view("pending".into(), &self.files, Some(cx.entity()), cx)).children(warn));
+        }
+        if phone {
+            card = card.leading(
                 Button::new("attach-phone").ghost().mb(px(1.)).with_size(px(34.)).rounded(px(17.)).icon(sf("plus")).dropdown_menu({
                     let e = cx.entity();
                     move |m, _, _| {
@@ -1974,110 +1775,71 @@ impl Kojiro {
                             .item(PopupMenuItem::new("Paste clipboard as file").icon(sf("doc.on.doc")).on_click(move |_, _, cx| b.update(cx, |v, cx| v.paste_as_file(cx))))
                     }
                 }),
-            ))
-            .child(
-                // The box: one line tall, grows with content; ↵ hint / send / stop on the right.
-                h_flex()
-                    .relative()
-                    // The text area turns ↑ ↓ ⇥ ⎋ into editor actions; claim them while the popup is open.
-                    .capture_action(cx.listener(|v, _: &gpui_kit::base::input::MoveUp, w, cx| if !v.mention_key("up", w, cx) && !v.slash_key("up", w, cx) { cx.propagate() }))
-                    .capture_action(cx.listener(|v, _: &gpui_kit::base::input::MoveDown, w, cx| if !v.mention_key("down", w, cx) && !v.slash_key("down", w, cx) { cx.propagate() }))
-                    .capture_action(cx.listener(|v, _: &gpui_kit::base::input::IndentInline, w, cx| if !v.mention_key("tab", w, cx) && !v.slash_key("tab", w, cx) { cx.propagate() }))
-                    .capture_action(cx.listener(|v, _: &gpui_kit::base::input::Escape, w, cx| if !v.mention_key("escape", w, cx) && !v.slash_key("escape", w, cx) { cx.propagate() }))
-                    .children(self.slash_popup(cx))
-                    .children(self.mention_popup(cx))
-                    .capture_action(cx.listener(|v, _: &gpui_kit::base::input::Paste, _, cx| {
-                        if !v.paste_attachment(cx) {
-                            cx.propagate();
+            );
+        } else {
+            card = card.tool(bare("attach", sf("plus")).tooltip("Attach").dropdown_menu(move |m, _, _| {
+                let (a, b, c) = (e.clone(), e.clone(), e.clone());
+                m.item(PopupMenuItem::new("Files…").icon(sf("paperclip")).on_click(move |_, _, cx| a.update(cx, |v, cx| v.attach(cx))))
+                    .item(PopupMenuItem::new("Screenshot…").icon(sf("photo")).on_click(move |_, _, cx| b.update(cx, |v, cx| v.screenshot(cx))))
+                    .item(PopupMenuItem::new("Paste clipboard as file").icon(sf("doc.on.doc")).on_click(move |_, _, cx| c.update(cx, |v, cx| v.paste_as_file(cx))))
+            }));
+        }
+        // Dictation: the mic records; pressed again, the clip becomes text in the box.
+        let secs = self.recording.as_ref().map(|r| r.started.elapsed().as_secs());
+        card = card
+            .tool(
+                h_flex().items_center()
+                    .child(bare("mic", sf(if secs.is_some() { "stop.circle.fill" } else { "mic" }))
+                        .tooltip(match (secs.is_some(), self.voice_messages()) {
+                            (true, true) => "Stop: the recording goes as a voice message (⌥⌘D)",
+                            (true, false) => "Stop and transcribe (⌥⌘D)",
+                            (false, true) => "Voice message: this agent takes audio (⌥⌘D)",
+                            (false, false) => "Dictate (⌥⌘D)",
+                        })
+                        .when(secs.is_some(), |b| b.text_color(t.colors.danger))
+                        .on_click(cx.listener(|v, _, w, cx| v.toggle_dictation(w, cx))))
+                    .children(secs.map(|s| div().text_color(t.colors.danger).font_family(t.mono_font_family.clone()).child(format!("{}:{:02}", s / 60, s % 60))))
+                    .when(self.transcribing, |d| d.child(ShimmerText::new("Transcribing…").id("dictating").highlight_color(accent))),
+            )
+            .tool(bare("image", sf("photo")).tooltip("Image generation (⇧⌘I)").selected(self.image)
+                .when(self.image, |b| b.text_color(accent))
+                .on_click(cx.listener(|v, _, _, cx| { v.image = !v.image; cx.notify() })));
+        for c in self.agent_controls(cx) {
+            card = card.tool(c);
+        }
+        card = card
+            .tool(div().flex_1().flex().justify_center().when(busy, |d| d.child(ShimmerText::new("Generating…").id("gen").highlight_color(accent))))
+            .tool(
+                Button::new("model").ghost().small().text_color(t.colors.foreground)
+                    .child(div().text_size(px(12.)).child(model))
+                    .dropdown_menu(move |mut m, _, _| {
+                        for (i, n) in names.iter().enumerate() {
+                            let e = e2.clone();
+                            m = m.item(PopupMenuItem::new(n.clone()).on_click(move |_, _, cx| e.update(cx, |v, cx| {
+                                let mut s = v.set.clone();
+                                s.active = i;
+                                v.settings_changed(s, cx);
+                            })));
                         }
-                    }))
-                    .w_full()
-                    .gap_2()
-                    .items_center()
-                    // Bare inside the card: the card is the surface.
-                    .min_h(px(36.)).pl(px(if phone { 4. } else { 8. })).pr(px(2.)).py(px(2.))
-                    .child(div().flex_1().min_w_0().child(Textarea::new(&self.input).appearance(false).text_size(px(self.set.fonts.size))
-                        .token(|ctx, _, cx| mention::render_token(ctx, cx)).on_token_click(mention::on_token_click(cx.entity().downgrade()))))
-                    .child(
-                        h_flex().id("send").size(px(if phone { 30. } else { 28. })).flex_none().justify_center().items_center().cursor_pointer()
-                            .map(|d| if phone { d.rounded_full() } else { d.rounded_lg() })
-                            .when(busy, |d| d.text_color(accent).hover(|s| s.bg(accent.opacity(0.12))))
-                            .when(!busy && !empty, |d| d.bg(accent).text_color(t.colors.background).hover(|s| s.opacity(0.85)))
-                            .when(!busy && empty, |d| d.text_color(muted))
-                            .child(if busy {
-                                div().size(px(9.)).rounded(px(2.)).bg(accent).into_any_element()
-                            } else if empty {
-                                Icon::new(sf("return")).into_any_element()
-                            } else {
-                                Icon::new(sf("arrow.up")).into_any_element()
-                            })
-                            .on_click(cx.listener(move |v, _, window, cx| if busy { v.stop() } else { v.send(window, cx) }))
-                            // Pops in when there is something to send (and when it turns into Stop).
-                            .with_animation(SharedString::from(format!("send-{}", if busy { "stop" } else if empty { "idle" } else { "ready" })),
-                                Animation::new(std::time::Duration::from_millis(240)).with_easing(bounce(ease_out_quint())), |d, t| d.opacity(0.4 + 0.6 * t)),
-                    ),
-            ))
-            .child(
-                // Bare row under the box: tools · context · model / effort.
-                // Clips and scrolls sideways when the column is narrow (never spills out of the card).
-                h_flex().id("tools").px_1().gap_0p5().items_center().text_size(px(12.)).text_color(muted)
-                    .overflow_x_scroll().flex_none().w_full()
-                    .when(!phone, |d| d.child(bare("attach", sf("plus")).tooltip("Attach").dropdown_menu(move |m, _, _| {
-                        let (a, b, c) = (e.clone(), e.clone(), e.clone());
-                        m.item(PopupMenuItem::new("Files…").icon(sf("paperclip")).on_click(move |_, _, cx| a.update(cx, |v, cx| v.attach(cx))))
-                            .item(PopupMenuItem::new("Screenshot…").icon(sf("photo")).on_click(move |_, _, cx| b.update(cx, |v, cx| v.screenshot(cx))))
-                            .item(PopupMenuItem::new("Paste clipboard as file").icon(sf("doc.on.doc")).on_click(move |_, _, cx| c.update(cx, |v, cx| v.paste_as_file(cx))))
-                    })))
-                    .child({
-                        // Dictation: the mic records; pressed again, the clip becomes text in the box.
-                        let secs = self.recording.as_ref().map(|r| r.started.elapsed().as_secs());
-                        h_flex().items_center()
-                            .child(bare("mic", sf(if secs.is_some() { "stop.circle.fill" } else { "mic" }))
-                                .tooltip(match (secs.is_some(), self.voice_messages()) {
-                                    (true, true) => "Stop: the recording goes as a voice message (⌥⌘D)",
-                                    (true, false) => "Stop and transcribe (⌥⌘D)",
-                                    (false, true) => "Voice message: this agent takes audio (⌥⌘D)",
-                                    (false, false) => "Dictate (⌥⌘D)",
-                                })
-                                .when(secs.is_some(), |b| b.text_color(t.colors.danger))
-                                .on_click(cx.listener(|v, _, w, cx| v.toggle_dictation(w, cx))))
-                            .children(secs.map(|s| div().text_color(t.colors.danger).font_family(t.mono_font_family.clone()).child(format!("{}:{:02}", s / 60, s % 60))))
-                            .when(self.transcribing, |d| d.child(ShimmerText::new("Transcribing…").id("dictating").highlight_color(accent)))
-                    })
-                    .child(bare("image", sf("photo")).tooltip("Image generation (⇧⌘I)").selected(self.image)
-                        .when(self.image, |b| b.text_color(accent))
-                        .on_click(cx.listener(|v, _, _, cx| { v.image = !v.image; cx.notify() })))
-                    .children(self.agent_controls(cx))
-                    .child(div().flex_1().flex().justify_center().when(busy, |d| d.child(ShimmerText::new("Generating…").id("gen").highlight_color(accent))))
-                    .child(
-                        Button::new("model").ghost().small().text_color(t.colors.foreground)
-                            .child(div().text_size(px(12.)).child(model))
-                            .dropdown_menu(move |mut m, _, _| {
-                                for (i, n) in names.iter().enumerate() {
-                                    let e = e2.clone();
-                                    m = m.item(PopupMenuItem::new(n.clone()).on_click(move |_, _, cx| e.update(cx, |v, cx| {
-                                        let mut s = v.set.clone();
-                                        s.active = i;
-                                        v.settings_changed(s, cx);
-                                    })));
-                                }
-                                m
-                            }),
-                    )
-                    .when(openai, |d| {
-                        d.child(
-                            Button::new("effort").ghost().with_size(px(26.)).text_color(muted)
-                                .child(div().text_size(px(12.)).child(match self.effort { None => "Auto", Some("low") => "Low", Some("medium") => "Medium", _ => "High" }))
-                                .dropdown_menu(move |mut m, _, _| {
-                                    for (label, val) in [("Auto (provider default)", None), ("Low", Some("low")), ("Medium", Some("medium")), ("High", Some("high"))] {
-                                        let e = e3.clone();
-                                        m = m.item(PopupMenuItem::new(label).on_click(move |_, _, cx| e.update(cx, |v, cx| { v.effort = val; cx.notify() })));
-                                    }
-                                    m
-                                }),
-                        )
+                        m
                     }),
-            ))
+            );
+        if openai {
+            card = card.tool(
+                Button::new("effort").ghost().with_size(px(26.)).text_color(muted)
+                    .child(div().text_size(px(12.)).child(match self.effort { None => "Auto", Some("low") => "Low", Some("medium") => "Medium", _ => "High" }))
+                    .dropdown_menu(move |mut m, _, _| {
+                        for (label, val) in [("Auto (provider default)", None), ("Low", Some("low")), ("Medium", Some("medium")), ("High", Some("high"))] {
+                            let e = e3.clone();
+                            m = m.item(PopupMenuItem::new(label).on_click(move |_, _, cx| e.update(cx, |v, cx| { v.effort = val; cx.notify() })));
+                        }
+                        m
+                    }),
+            );
+        }
+        // One card (chips, attachments, input, tools) floating over the thread; the outer padding
+        // sets its width. Phones: clear the home indicator / bottom inset.
+        div().w_full().px(relative(pad)).pb(px(if self.form.touch() && form::safe_area().bottom == 0. { 22. } else { 10. })).child(card)
     }
 }
 
@@ -2086,23 +1848,10 @@ fn files_view(id: SharedString, files: &[Attachment], removable: Option<Entity<K
     // Sent messages: images inline at a readable size (click → lightbox), documents as cards.
     // Pending (composer): compact cards with remove buttons.
     let inline = removable.is_none();
-    let images: Vec<&Attachment> = if inline { files.iter().filter(|f| f.is_image()).collect() } else { vec![] };
-    let single = images.len() == 1;
-    let theme = cx.theme().clone();
+    let images: Vec<(std::path::PathBuf, SharedString)> = if inline { files.iter().filter(|f| f.is_image()).map(|f| (f.path.clone(), SharedString::from(format!("{} — {}", f.name, f.describe())))).collect() } else { vec![] };
     let gallery = (!images.is_empty()).then(|| {
-        h_flex().flex_wrap().gap_1p5().children(images.iter().enumerate().map(|(i, f)| {
-            let (path, me) = (f.path.clone(), me.clone());
-            div().id(SharedString::from(format!("{id}-img-{i}"))).rounded_lg().overflow_hidden().cursor_pointer()
-                .border_1().border_color(theme.colors.border)
-                .hover(|s| s.border_color(theme.colors.primary.opacity(0.6)))
-                .child(if single {
-                    img(f.path.clone()).max_w(px(420.)).max_h(px(320.)).object_fit(ObjectFit::Contain).into_any_element()
-                } else {
-                    img(f.path.clone()).size(px(148.)).object_fit(ObjectFit::Cover).into_any_element()
-                })
-                .tooltip({ let n = SharedString::from(format!("{} — {}", f.name, f.describe())); move |w, cx| gpui_kit::component::tooltip::Tooltip::new(n.clone()).build(w, cx) })
-                .on_click(move |_, _, cx| me.update(cx, |v, cx| { v.lightbox = Some(path.clone()); cx.notify() }))
-        }))
+        let me = me.clone();
+        chat::gallery(id.clone(), &images, cx, move |path, _, cx| me.update(cx, |v, cx| { v.lightbox = Some(path); cx.notify() }))
     });
     let cards: Vec<(usize, &Attachment)> = files.iter().enumerate().filter(|(_, f)| !(inline && f.is_image())).collect();
     let group = (!cards.is_empty()).then(|| AttachmentGroup::new(id.clone()).children(cards.into_iter().map(|(i, f)| {
@@ -2584,63 +2333,27 @@ pub fn launch() {
 /// What went into a reply besides the conversation: referenced chats and documents, and the
 /// passages found by meaning, as small chips (a click opens the chat or the page).
 fn refs_view(key: Uuid, refs: &[crate::store::Ref], cx: &mut Context<Kojiro>) -> AnyElement {
-    let theme = cx.theme().clone();
-    let mut seen = std::collections::HashSet::new();
-    h_flex()
-        .flex_wrap()
-        .gap_1()
-        .items_center()
-        .text_size(px(11.5))
-        .text_color(theme.colors.muted_foreground)
-        .child(div().mr_0p5().child("Context"))
-        .children(refs.iter().filter(|r| seen.insert((r.kind.clone(), r.id, r.page))).enumerate().map(|(i, r)| {
-            let (icon, label) = match r.kind.as_str() {
-                "chat" => ("bubble.left", r.label.clone()),
-                "doc" => ("doc.text", if r.page > 0 { format!("{} p.{}", r.label, r.page) } else { r.label.clone() }),
-                _ => ("text.magnifyingglass", format!("{} p.{}", r.label, r.page)),
+    let chips: Vec<chat::Ref> = refs
+        .iter()
+        .map(|r| {
+            let (icon, page) = match r.kind.as_str() {
+                "chat" => ("bubble.left", 0),
+                "doc" => ("doc.text", r.page as u32),
+                _ => ("text.magnifyingglass", r.page as u32),
             };
-            let r = r.clone();
-            h_flex()
-                .id(SharedString::from(format!("ref-{key}-{i}")))
-                .gap_1()
-                .px_1p5()
-                .py_0p5()
-                .rounded_md()
-                .border_1()
-                .border_color(theme.colors.border)
-                .cursor_pointer()
-                .hover(|d| d.bg(theme.colors.muted))
-                .child(sf(icon).with_size(px(12.)))
-                .child(div().max_w(px(220.)).truncate().child(label))
-                .on_click(cx.listener(move |v, _, _, cx| match r.kind.as_str() {
-                    "chat" => {
-                        v.open(Some(r.id), cx);
-                        cx.notify()
-                    }
-                    _ => v.open_doc(r.id, r.page.max(1), cx),
-                }))
-        }))
-        .into_any_element()
+            chat::Ref { icon, label: r.label.clone().into(), page }
+        })
+        .collect();
+    let (me, refs) = (cx.entity().downgrade(), refs.to_vec());
+    chat::refs(key, &chips, cx, move |i, _, cx| {
+        let r = refs[i].clone();
+        me.update(cx, |v, cx| match r.kind.as_str() {
+            "chat" => {
+                v.open(Some(r.id), cx);
+                cx.notify()
+            }
+            _ => v.open_doc(r.id, r.page.max(1), cx),
+        })
+        .ok();
+    })
 }
-
-/// A command's output, structured (`report::parse`): titles, key/value rows, real bars for shares
-/// and ratios, compact tables. Dense and high-contrast, like an IDE's panels.
-
-#[cfg(test)]
-mod step_place_tests {
-    use super::{cuts_of, pieces};
-    use crate::store::Step;
-
-    #[test]
-    fn replies_cut_where_steps_were_issued() {
-        let text = "Let me look. Found it: the bug is here. Fixed.";
-        let step = |id: &str, at: usize| Step { id: id.into(), at, ..Default::default() };
-        let steps = [step("a", 0), step("b", 12), step("c", 12), step("d", 39), step("e", text.len())];
-        let cuts = cuts_of(text, &steps);
-        assert_eq!(cuts, vec![12, 39]);
-        assert_eq!(pieces(text, &cuts), vec!["Let me look.", " Found it: the bug is here.", " Fixed."]);
-        // An offset inside a character moves back to its start.
-        assert_eq!(cuts_of("aé b", &[step("x", 2)]), vec![1]);
-    }
-}
-
