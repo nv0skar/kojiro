@@ -62,7 +62,7 @@ ipc = ["kojiro-commons/ipc"]
 kojiro-commons = { path = "commons", default-features = false }
 # The cross-platform host, components and packaging (../gpui_universal; a git dependency once
 # it's published).
-gpui-universal = { path = "../gpui_universal/crates/universal", features = ["icons", "math", "webview", "bridge"] }
+gpui-universal = { path = "../gpui_universal/universal", features = ["icons", "math", "webview", "bridge"] }
 anyhow = "1.0.105"
 base64 = "0.23.1"
 dirs = "7.0.0"
