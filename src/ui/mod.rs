@@ -55,12 +55,13 @@ use kojiro_commons::{
 };
 
 gpui_kit::assets::icon_assets!(ExtraIcons, [Reply, Pencil, GitBranch, Paperclip, Image, X, MessageSquare, CornerDownLeft]);
-// Lucide stand-ins for SF Symbols off macOS (see `sf::lucide`).
-#[cfg(not(target_os = "macos"))]
+// Lucide stand-ins for SF Symbols off Apple platforms (see `sf::lucide`).
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 gpui_kit::assets::icon_assets!(SfStandIns, [
     X, Plus, Folder, FolderPlus, Copy, Search, Inbox, ChevronRight, ChevronLeft, ChevronDown, GitBranch, Image, Settings,
     PanelLeft, PanelRight, Paperclip, MessageSquare, Reply, Pin, Ellipsis, ArrowUp, RotateCw, Trash, SquarePen, CornerDownLeft,
-    CopyPlus, SquarePlay, Pencil, Info, TriangleAlert, Check, Maximize2, Share, Circle,
+    CopyPlus, SquarePlay, Pencil, Info, TriangleAlert, Check, Maximize2, Share, Circle, TextCursor, Terminal, FileText, Globe,
+    Users, Brain, ArrowRight, LibraryBig, Mic, CircleStop, Menu, ListIndentIncrease, TextSearch,
 ]);
 
 /// Component icons + the few extra Lucide glyphs we use.
@@ -70,7 +71,7 @@ impl AssetSource for AppAssets {
         if let Some(svg) = sf::load(path) {
             return Ok(Some(svg));
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         if let Some(b) = SfStandIns.load(path)? {
             return Ok(Some(b));
         }

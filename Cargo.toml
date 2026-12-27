@@ -74,6 +74,12 @@ objc2-foundation = { version = "0.3", features = ["NSString", "NSData", "NSDicti
 objc2-app-kit = { version = "0.3", features = ["NSImage", "NSImageRep", "NSBitmapImageRep", "NSFontDescriptor", "NSGraphics", "objc2-core-foundation"] }
 objc2-speech = "0.3.2"
 
+# SF Symbols on iOS, through UIKit.
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSData"] }
+objc2-ui-kit = { version = "0.3", features = ["UIImage", "UIImageConfiguration", "UIImageSymbolConfiguration", "objc2-core-foundation"] }
+
 # Interactive screenshots through the XDG portal (GNOME, KDE, COSMIC). Same version and runtime as
 # gpui's (async-io): ashpd refuses both async-io and tokio, and features unify.
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -52,6 +52,11 @@ pub struct Kernel {
     distilled: Mutex<(String, Vec<Instant>)>,
     /// The last maintenance pass: when, and what it removed.
     maintained: Mutex<Option<(u64, String)>>,
+    /// Peer-to-peer sync ([`crate::peer`]): the engine, the listener if serving (its address),
+    /// and whether something changed since the last exchange.
+    peers: Option<Arc<crate::peer::Engine>>,
+    serving: Mutex<Option<(String, tokio::task::AbortHandle)>>,
+    peer_dirty: AtomicBool,
     started: u64,
     stop: AtomicBool,
 }
@@ -132,6 +137,9 @@ impl Kernel {
             watch: Mutex::new(None),
             distilled: Mutex::new((String::new(), vec![])),
             maintained: Mutex::new(None),
+            peers: crate::peer::Engine::open(dir().join("peers")).inspect_err(|e| eprintln!("peer sync: {e:#}")).ok().map(Arc::new),
+            serving: Mutex::new(None),
+            peer_dirty: AtomicBool::new(false),
             started: now(),
             stop: AtomicBool::new(false),
         });
@@ -148,6 +156,10 @@ impl Kernel {
         tokio::spawn(maintain_every(Arc::downgrade(&k)));
         tokio::spawn(k.clone().backfill_cwd());
         tokio::spawn(distill_every(Arc::downgrade(&k)));
+        tokio::spawn(peer_sync_every(Arc::downgrade(&k)));
+        if Settings::load().peers.listen.is_some() {
+            eprintln!("peer sync: {}", k.serve_peers());
+        }
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             let roots = k.read(Op::Roots).await.unwrap_or_default().into_iter().map(|r| std::path::PathBuf::from(r.path)).collect();
@@ -185,6 +197,7 @@ impl Kernel {
         lock(&self.hot).remove(&id);
         lock(&self.index).insert(id, Meta::of(&c));
         self.ops.send(Op::Save(c)).ok();
+        self.peer_dirty.store(true, Ordering::Relaxed);
         self.emit(Event::Changed(id));
     }
 
@@ -220,6 +233,9 @@ impl Kernel {
             let ids: Vec<Uuid> = hot.iter().filter(|(_, h)| all || h.last.elapsed() >= QUIET || h.first.elapsed() >= AT_MOST).map(|(id, _)| *id).collect();
             ids.into_iter().filter_map(|id| hot.remove(&id)).map(|h| h.chat).collect()
         };
+        if !due.is_empty() {
+            self.peer_dirty.store(true, Ordering::Relaxed);
+        }
         for c in due {
             self.ops.send(Op::Save(c)).ok();
         }
@@ -326,24 +342,17 @@ impl Kernel {
                 Resp::Ok
             }
             Req::Delete(id) => {
-                // The memories only this chat held, asked before the delete takes their sources.
-                let orphans = self.read(|r| Op::Orphans(id, r)).await.unwrap_or_default();
-                lock(&self.index).remove(&id);
-                lock(&self.hot).remove(&id);
-                self.ops.send(Op::Delete(id)).ok();
-                self.emit(Event::Deleted(id));
-                let set = Settings::load().distill;
-                if set.forget_on_delete && !orphans.is_empty() {
-                    let ops = self.ops.clone();
-                    tokio::spawn(async move {
-                        for memory in orphans {
-                            let r = distill::forget(&set, &memory).await;
-                            let error = r.err().map(|e| format!("{e:#}"));
-                            ops.send(Op::Logged(db::LogEntry { chat: id, op: if error.is_some() { "error" } else { "forget" }, memory: Some(memory), title: "deleted with its chat".into(), error })).ok();
-                        }
-                    });
-                }
+                self.delete_chat(id).await;
                 Resp::Ok
+            }
+            Req::PeerSync(only) => Resp::Text(self.peer_sync(only.as_deref()).await),
+            Req::PeerServe => Resp::Text(self.serve_peers()),
+            Req::PeerStatus => {
+                let set = Settings::load().peers;
+                let serving = lock(&self.serving).as_ref().map_or("not serving (kojiro sync serve)".into(), |(a, _)| format!("serving on {a}"));
+                let peers = if set.list.is_empty() { "no peers (kojiro sync add)".into() } else { set.list.iter().map(|p| format!("{} {}", p.name, p.url)).collect::<Vec<_>>().join(", ") };
+                let mirror = self.peers.as_ref().map_or("unavailable".into(), |e| e.report());
+                Resp::Text(format!("{serving}\npeers: {peers}\n{mirror}"))
             }
             Req::Sync => {
                 tokio::spawn(self.clone().sync());
@@ -540,6 +549,76 @@ impl Kernel {
                 Resp::Ok
             }
         }
+    }
+
+    /// Deletes a chat (a client's, or a peer's tombstone): its rows, and the memories only it held
+    /// when the distiller is set to forget them.
+    async fn delete_chat(&self, id: Uuid) {
+        // The memories only this chat held, asked before the delete takes their sources.
+        let orphans = self.read(|r| Op::Orphans(id, r)).await.unwrap_or_default();
+        lock(&self.index).remove(&id);
+        lock(&self.hot).remove(&id);
+        self.ops.send(Op::Delete(id)).ok();
+        self.peer_dirty.store(true, Ordering::Relaxed);
+        self.emit(Event::Deleted(id));
+        let set = Settings::load().distill;
+        if set.forget_on_delete && !orphans.is_empty() {
+            let ops = self.ops.clone();
+            tokio::spawn(async move {
+                for memory in orphans {
+                    let r = distill::forget(&set, &memory).await;
+                    let error = r.err().map(|e| format!("{e:#}"));
+                    ops.send(Op::Logged(db::LogEntry { chat: id, op: if error.is_some() { "error" } else { "forget" }, memory: Some(memory), title: "deleted with its chat".into(), error })).ok();
+                }
+            });
+        }
+    }
+
+    /// Syncs with every configured peer (or the one named): a line per peer.
+    async fn peer_sync(&self, only: Option<&str>) -> String {
+        let Some(engine) = self.peers.clone() else { return "peer sync is unavailable (see the kernel log)".into() };
+        let set = Settings::load().peers;
+        let list: Vec<_> = set.list.iter().filter(|p| only.is_none_or(|n| p.name.eq_ignore_ascii_case(n))).collect();
+        if list.is_empty() {
+            return match only {
+                Some(n) => format!("no peer named {n:?} (kojiro sync add)"),
+                None => "no peers configured (kojiro sync add <name> <ws://host:port>)".into(),
+            };
+        }
+        self.peer_dirty.store(false, Ordering::Relaxed);
+        let (mut lines, mut pulled, mut error) = (vec![], false, None);
+        for p in list {
+            match engine.sync_with(self, p).await {
+                Ok(r) => {
+                    pulled |= r.applied > 0;
+                    lines.push(format!("{}: {r}", p.name));
+                }
+                Err(e) => {
+                    error = Some(format!("{}: {e:#}", p.name));
+                    lines.push(format!("{}: {e:#}", p.name));
+                }
+            }
+        }
+        self.emit(Event::Synced { pulled, error });
+        lines.join("\n")
+    }
+
+    /// (Re)starts serving peers on `peers.listen`; stops when it's unset.
+    fn serve_peers(self: &Arc<Self>) -> String {
+        if let Some((_, h)) = lock(&self.serving).take() {
+            h.abort();
+        }
+        let set = Settings::load().peers;
+        let (Some(listen), Some(engine)) = (set.listen.clone(), self.peers.clone()) else { return "not serving".into() };
+        let k = self.clone();
+        let addr = listen.clone();
+        let task = tokio::spawn(async move {
+            if let Err(e) = crate::peer::serve(engine, k, addr.clone(), set.secret()).await {
+                eprintln!("peer sync: serving on {addr}: {e:#}");
+            }
+        });
+        *lock(&self.serving) = Some((listen.clone(), task.abort_handle()));
+        format!("serving on {listen}")
     }
 
     /// One background question to an engine: an OpenAI-compatible endpoint, or an ACP agent in a
@@ -1442,6 +1521,55 @@ fn watch(k: std::sync::Weak<Kernel>, roots: Vec<std::path::PathBuf>) -> Option<m
     Some(add)
 }
 
+/// Peer sync: soon after starting, a few seconds after a change, and every `peers.every_minutes`.
+async fn peer_sync_every(k: std::sync::Weak<Kernel>) {
+    let mut last: Option<Instant> = None;
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let Some(k) = k.upgrade() else { return };
+        let set = Settings::load().peers;
+        if set.list.is_empty() {
+            continue;
+        }
+        let every = Duration::from_secs(set.every_minutes.max(1) * 60);
+        let due = last.is_none_or(|t| t.elapsed() >= every || (k.peer_dirty.load(Ordering::Relaxed) && t.elapsed() >= Duration::from_secs(10)));
+        if due {
+            last = Some(Instant::now());
+            let report = k.peer_sync(None).await;
+            if report.contains("error") || report.contains("refused") || report.contains("connecting") {
+                eprintln!("peer sync: {report}");
+            }
+        }
+    }
+}
+
+impl crate::peer::Host for Kernel {
+    fn chats(&self) -> Vec<Meta> {
+        lock(&self.index).values().cloned().collect()
+    }
+    async fn chat(&self, id: Uuid) -> Option<Chat> {
+        self.current(id).await
+    }
+    async fn deleted(&self, id: Uuid) -> bool {
+        self.read(|r| Op::Deleted(vec![id], r)).await.is_ok_and(|d| d.contains(&id))
+    }
+    fn busy(&self, id: Uuid) -> bool {
+        lock(&self.live).contains_key(&id)
+    }
+    fn save(&self, chat: Chat) {
+        Kernel::save(self, chat)
+    }
+    async fn delete(&self, id: Uuid) {
+        self.delete_chat(id).await
+    }
+    fn drop_msgs(&self, ids: Vec<Uuid>) {
+        self.ops.send(Op::DeleteMsgs(ids)).ok();
+    }
+    fn files(&self) -> std::path::PathBuf {
+        dir().join("files")
+    }
+}
+
 async fn sync_every_minute(k: std::sync::Weak<Kernel>) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
@@ -1471,6 +1599,45 @@ mod tests {
         // SAFETY: test-local; every test sets the same value before the DB is first opened.
         unsafe { std::env::set_var("KOJIRO_DIR", &d) };
         Kernel::open().await
+    }
+
+    /// The kernel as a sync peer: an in-memory kernel dials it, and each ends up with the
+    /// other's chat; a deletion on the other side reaches the kernel's database.
+    #[tokio::test]
+    async fn the_kernel_syncs_with_a_peer() -> Result<()> {
+        use crate::peer::{Engine, Host as _, mem::Mem};
+        let k = test_kernel().await?;
+        let mut mine = Chat::new();
+        mine.title = format!("kernel chat {}", Uuid::new_v4().simple());
+        mine.push(None, Role::User, "from the kernel".into(), vec![], None);
+        k.handle(Req::Save(mine.clone())).await;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        let listen = format!("127.0.0.1:{port}");
+        tokio::spawn(crate::peer::serve(k.peers.clone().expect("engine"), k.clone(), listen.clone(), "t".into()));
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect(&listen).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let other = std::env::temp_dir().join(format!("kojiro-peer-k-{}", Uuid::new_v4().simple()));
+        let (engine, host) = (Engine::open(other.join("peers"))?, Mem::new(&other));
+        let mut theirs = Chat::new();
+        theirs.title = "from the phone".into();
+        theirs.push(None, Role::User, "hello mac".into(), vec![], None);
+        host.put(theirs.clone());
+        let peer = crate::store::Peer { name: "kernel".into(), url: format!("ws://{listen}"), token: "t".into(), token_env: None };
+        engine.sync_with(&*host, &peer).await?;
+        assert_eq!(host.get(mine.id).map(|c| c.msgs[0].text.clone()).as_deref(), Some("from the kernel"));
+        let Resp::Chat(Some(got)) = k.handle(Req::Get(theirs.id)).await else { panic!("the phone's chat didn't arrive") };
+        assert_eq!(got.msgs[0].text, "hello mac");
+        // The phone deletes the kernel's chat.
+        host.remove(mine.id);
+        engine.sync_with(&*host, &peer).await?;
+        assert!(!k.chats().iter().any(|m| m.id == mine.id), "the deletion reached the kernel");
+        assert!(k.deleted(mine.id).await);
+        std::fs::remove_dir_all(&other).ok();
+        Ok(())
     }
 
     /// A document no one asked to read still opens whole, from its own text, page-marked.

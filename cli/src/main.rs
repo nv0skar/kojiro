@@ -96,8 +96,12 @@ enum Cmd {
         #[arg(long)]
         at: Option<String>,
     },
-    /// Push and pull against Turso Cloud now
-    Sync,
+    /// Sync now: with your other kernels (peer to peer, see `sync add`) and with Turso Cloud, as
+    /// configured. `sync serve` lets other kernels (the iPhone app, another Mac) sync with this one
+    Sync {
+        #[command(subcommand)]
+        action: Option<SyncCmd>,
+    },
     /// Show or set a chat's working folder (agents start there; Claude Code continues there)
     Cwd {
         chat: String,
@@ -240,6 +244,37 @@ enum Cmd {
     /// Print shell functions for your shell's config: `kq <question>` asks kojiro from the
     /// prompt (in the repository you're in), `kq` alone opens it. E.g. `kojiro shell-init fish | source`
     ShellInit { shell: String },
+}
+
+#[derive(Subcommand)]
+enum SyncCmd {
+    /// Let other kernels sync with this one: listen on an address (saved in settings, so the
+    /// kernel serves from then on). Prints the secret they need, generating one if there's none
+    Serve {
+        /// Address and port: `0.0.0.0:7790`, or a Tailscale address
+        #[arg(long, default_value = "0.0.0.0:7790")]
+        listen: String,
+        /// The secret peers present (default: the configured one, or a new random one)
+        #[arg(long, env = "KOJIRO_PEER_TOKEN")]
+        token: Option<String>,
+        /// Stop serving
+        #[arg(long)]
+        stop: bool,
+    },
+    /// Sync with the configured peers now (or only the one named)
+    Now { peer: Option<String> },
+    /// Serving, peers, and how the last exchanges went
+    Status,
+    /// Add (or update) a peer: another kernel's `sync serve` address and its secret
+    Add {
+        name: String,
+        /// `ws://host:7790` (Tailscale, LAN), or `wss://` behind a TLS proxy
+        url: String,
+        #[arg(long, env = "KOJIRO_PEER_TOKEN")]
+        token: Option<String>,
+    },
+    /// Remove a peer
+    Remove { name: String },
 }
 
 #[derive(Subcommand)]
@@ -532,6 +567,71 @@ pub(crate) fn edit_settings() -> Result<bool> {
 }
 
 /// Connect to a provider's agent (if it is one) and wait until it has introduced itself.
+/// `kojiro sync serve | now | status | add | remove`.
+async fn sync_peers(action: SyncCmd) -> Result<()> {
+    let mut set = Settings::load();
+    match action {
+        SyncCmd::Serve { listen, token, stop } => {
+            if stop {
+                set.peers.listen = None;
+            } else {
+                listen.parse::<SocketAddr>().with_context(|| format!("{listen} isn't an address:port"))?;
+                if let Some(t) = token {
+                    set.peers.token = t;
+                }
+                if set.peers.secret().is_empty() {
+                    set.peers.token = uuid::Uuid::new_v4().simple().to_string();
+                }
+                set.peers.listen = Some(listen);
+            }
+            set.save()?;
+            let Resp::Text(state) = Link::connect().await?.ask(Req::PeerServe).await? else { bail!("unexpected answer") };
+            eprintln!("{} {state}", "sync".green());
+            if !stop {
+                eprintln!("on the other device: kojiro sync add <name> ws://<this machine>:<port> --token {}", set.peers.secret());
+            }
+            Ok(())
+        }
+        SyncCmd::Now { peer } => {
+            let Resp::Text(report) = Link::connect().await?.ask(Req::PeerSync(peer)).await? else { bail!("unexpected answer") };
+            println!("{report}");
+            Ok(())
+        }
+        SyncCmd::Status => {
+            let Resp::Text(report) = Link::connect().await?.ask(Req::PeerStatus).await? else { bail!("unexpected answer") };
+            println!("{report}");
+            Ok(())
+        }
+        SyncCmd::Add { name, url, token } => {
+            check_peer_url(&url)?;
+            set.peers.list.retain(|p| !p.name.eq_ignore_ascii_case(&name));
+            set.peers.list.push(kojiro_commons::store::Peer { name: name.clone(), url, token: token.unwrap_or_default(), token_env: None });
+            set.save()?;
+            eprintln!("{} {name} (the kernel syncs with it within seconds; `kojiro sync now` to wait for it)", "added".green());
+            Ok(())
+        }
+        SyncCmd::Remove { name } => {
+            let before = set.peers.list.len();
+            set.peers.list.retain(|p| !p.name.eq_ignore_ascii_case(&name));
+            if set.peers.list.len() == before {
+                bail!("no peer named {name:?}");
+            }
+            set.save()?;
+            eprintln!("{} {name}", "removed".green());
+            Ok(())
+        }
+    }
+}
+
+/// A peer address kojiro can dial: `ws://` or `wss://`, with a host.
+fn check_peer_url(url: &str) -> Result<()> {
+    let host = url.strip_prefix("ws://").or_else(|| url.strip_prefix("wss://"));
+    if host.is_none_or(|h| h.is_empty()) {
+        bail!("{url} isn't a peer address: use ws://host:7790 (or wss:// behind a TLS proxy)");
+    }
+    Ok(())
+}
+
 pub(crate) async fn agent_for(set: &Settings) -> Result<Option<Acp>> {
     let Some(p) = set.provider() else { bail!("no provider configured — add one in the app or settings.json") };
     let Some(acp) = Acp::for_provider(&tokio::runtime::Handle::current(), p, &set.mcp_servers) else { return Ok(None) };
@@ -648,8 +748,20 @@ async fn main() -> Result<()> {
             eprintln!("{} {}  {}", "forked".green(), f.title, (&f.id.to_string()[..8]).bright_black());
             Ok(())
         }
-        Cmd::Sync => {
+        Cmd::Sync { action: Some(action) } => sync_peers(action).await,
+        Cmd::Sync { action: None } => {
+            let set = Settings::load();
             let link = Link::connect().await?;
+            if !set.peers.list.is_empty() {
+                let Resp::Text(report) = link.ask(Req::PeerSync(None)).await? else { bail!("unexpected answer") };
+                eprintln!("{}\n{report}", "peers".green());
+            }
+            if set.sync.as_ref().is_none_or(|r| r.url.is_empty()) {
+                if set.peers.list.is_empty() {
+                    bail!("nothing to sync with: add a peer (kojiro sync add <name> ws://host:7790) or set Turso Cloud (settings › sync)");
+                }
+                return Ok(());
+            }
             let mut events = link.events()?;
             link.ask(Req::Sync).await?;
             let outcome = tokio::time::timeout(std::time::Duration::from_secs(120), async {

@@ -20,6 +20,7 @@ pub mod ipc;
 pub mod kernel;
 pub mod llm;
 pub mod mcp;
+pub mod peer;
 pub mod memory;
 pub mod prompt;
 pub mod proto;

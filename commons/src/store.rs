@@ -128,6 +128,9 @@ pub struct Settings {
     pub layout: Layout,
     /// Turso Cloud sync (plain, over TLS). Applied on next launch.
     pub sync: Option<Remote>,
+    /// Peer-to-peer sync between kojiro kernels (Mac, iPhone, another Mac): chats merge as CRDTs,
+    /// with no server in the middle. See [`crate::peer`].
+    pub peers: Peers,
     /// Embeddings for semantic search.
     pub embed: Embed,
     /// The distiller: chats that went quiet become Octobrain memories and knowledge notes.
@@ -259,6 +262,58 @@ impl Default for Distill {
     fn default() -> Self {
         Self { enabled: false, engine: None, quiet_minutes: 30, per_hour: 12, documents: false, memory: None, octobrain: "octobrain".into(), forget_on_delete: true }
     }
+}
+
+/// Peer-to-peer sync ([`crate::peer`]): this kernel serves on `listen`, and syncs with `list`.
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Peers {
+    /// Serve other kernels here (`0.0.0.0:7790`, a Tailscale address…); none: don't serve.
+    pub listen: Option<String>,
+    /// The secret peers present when they connect here (or the environment variable holding it).
+    /// Required unless `listen` is a loopback address.
+    pub token: String,
+    pub token_env: Option<String>,
+    /// Kernels to sync with: on start, a few seconds after a change, and every `every_minutes`.
+    pub list: Vec<Peer>,
+    pub every_minutes: u64,
+}
+
+impl Default for Peers {
+    fn default() -> Self {
+        Self { listen: None, token: String::new(), token_env: None, list: vec![], every_minutes: 5 }
+    }
+}
+
+impl Peers {
+    /// The secret this kernel expects (`token`, else `token_env`'s value).
+    pub fn secret(&self) -> String {
+        secret(&self.token, self.token_env.as_deref())
+    }
+}
+
+/// Another kernel: its `kojiro sync serve` address (`ws://mac.tail1234.ts.net:7790`, or `wss://`
+/// behind a TLS proxy) and the secret it expects.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Peer {
+    pub name: String,
+    pub url: String,
+    pub token: String,
+    pub token_env: Option<String>,
+}
+
+impl Peer {
+    pub fn secret(&self) -> String {
+        secret(&self.token, self.token_env.as_deref())
+    }
+}
+
+fn secret(token: &str, env: Option<&str>) -> String {
+    if !token.is_empty() {
+        return token.to_string();
+    }
+    env.and_then(|e| std::env::var(e).ok()).unwrap_or_default()
 }
 
 /// Remote replica: `libsql://<db>.turso.io` (or https://…) and a database auth token.

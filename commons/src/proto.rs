@@ -71,6 +71,13 @@ pub enum Req {
     RenameRoot(String, String),
     /// Read again the pages that wanted a vision model and had none (all roots, or one).
     Reread(Option<String>),
+    /// Sync with the configured peers now (or the one named), kernel to kernel
+    /// ([`crate::peer`]); answers with a line per peer.
+    PeerSync(Option<String>),
+    /// (Re)start serving peers on `peers.listen` (stop when unset).
+    PeerServe,
+    /// Peer sync: serving, peers, and how the last exchanges went.
+    PeerStatus,
     Status,
     Shutdown,
 }

@@ -10,6 +10,7 @@
     "tui",
     "cli",
     "terminal",
+    "sync",
     "settings",
     "troubleshooting"
 ]

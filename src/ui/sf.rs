@@ -1,6 +1,7 @@
-//! SF Symbols as gpui icons, rendered at runtime through AppKit (never shipped in the bundle,
-//! which keeps within the SF Symbols licence for Apple-platform apps). Elsewhere (Linux: GNOME,
-//! KDE, COSMIC) each name maps to the Lucide glyph that gpui-kit ships, embedded in `ui/mod.rs`.
+//! SF Symbols as gpui icons, rendered at runtime through AppKit (macOS) or UIKit (iOS), never
+//! shipped in the bundle, which keeps within the SF Symbols licence for Apple-platform apps.
+//! Elsewhere (Linux: GNOME, KDE, COSMIC) each name maps to the Lucide glyph that gpui-kit ships,
+//! embedded in `ui/mod.rs`.
 //!
 //! `sf("doc.on.doc")` is an [`Icon`] whose path `sf/doc.on.doc.svg` is served by [`load`]:
 //! the symbol is drawn large as a template image and wrapped as an SVG alpha mask, so gpui tints
@@ -12,12 +13,12 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use gpui_kit::component::Icon;
 
 pub fn sf(name: &str) -> Icon {
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
         Icon::empty().path(format!("sf/{name}.svg"))
     } else {
         Icon::empty().path(format!("icons/{}.svg", lucide(name)))
@@ -67,6 +68,12 @@ fn lucide(name: &str) -> &'static str {
         "person.2" => "users",
         "brain" => "brain",
         "arrow.right" => "arrow-right",
+        "books.vertical" => "library-big",
+        "mic" => "mic",
+        "stop.circle.fill" => "circle-stop",
+        "line.3.horizontal" => "menu",
+        "list.bullet.indent" => "list-indent-increase",
+        "text.magnifyingglass" => "text-search",
         _ => "circle",
     }
 }
@@ -96,19 +103,58 @@ fn render(name: &str) -> Option<Vec<u8>> {
     let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
     let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }?;
     let (w, h) = (size.width, size.height);
-    // Square viewBox so symbols of different aspect ratios centre consistently.
-    let s = w.max(h);
-    let (x, y) = ((s - w) / 2., (s - h) / 2.);
-    Some(
-        format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {s} {s}"><image x="{x}" y="{y}" width="{w}" height="{h}" href="data:image/png;base64,{}"/></svg>"#,
-            B64.encode(png.to_vec())
-        )
-        .into_bytes(),
-    )
+    Some(mask(w, h, &png.to_vec()))
 }
 
-#[cfg(not(target_os = "macos"))]
+/// iOS: the same, through UIKit.
+#[cfg(target_os = "ios")]
+fn render(name: &str) -> Option<Vec<u8>> {
+    use objc2_foundation::NSString;
+    use objc2_ui_kit::{UIImage, UIImagePNGRepresentation, UIImageSymbolConfiguration, UIImageSymbolWeight};
+
+    const POINTS: f64 = 44.0;
+    let cfg = UIImageSymbolConfiguration::configurationWithPointSize_weight(POINTS, UIImageSymbolWeight::Regular);
+    let img = UIImage::systemImageNamed_withConfiguration(&NSString::from_str(name), Some(&cfg))?;
+    // SAFETY: a plain property read on an image we hold.
+    let size = unsafe { img.size() };
+    let png = UIImagePNGRepresentation(&img)?;
+    Some(mask(size.width, size.height, &png.to_vec()))
+}
+
+/// The symbol's PNG as an SVG alpha mask in a square viewBox, so symbols of different aspect
+/// ratios centre consistently and gpui tints them with the text colour.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn mask(w: f64, h: f64, png: &[u8]) -> Vec<u8> {
+    let s = w.max(h);
+    let (x, y) = ((s - w) / 2., (s - h) / 2.);
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {s} {s}"><image x="{x}" y="{y}" width="{w}" height="{h}" href="data:image/png;base64,{}"/></svg>"#,
+        B64.encode(png)
+    )
+    .into_bytes()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn render(_: &str) -> Option<Vec<u8>> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every symbol the UI asks for has a Lucide stand-in (Linux would draw a circle otherwise).
+    #[test]
+    fn every_symbol_in_use_has_a_stand_in() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
+        let mut missing = vec![];
+        for f in std::fs::read_dir(dir).unwrap().flatten() {
+            let src = std::fs::read_to_string(f.path()).unwrap_or_default();
+            for part in src.split("sf(\"").skip(1) {
+                let name = part.split('"').next().unwrap_or_default();
+                if super::lucide(name) == "circle" {
+                    missing.push(name.to_string());
+                }
+            }
+        }
+        assert!(missing.is_empty(), "no Lucide stand-in for {missing:?}");
+    }
 }
