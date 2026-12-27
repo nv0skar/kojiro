@@ -24,7 +24,6 @@ pub mod peer;
 pub mod memory;
 pub mod prompt;
 pub mod proto;
-pub mod report;
 /// Every prompt kojiro sends, from `prompts.json` (checked and turned into constants by build.rs).
 pub mod prompts {
     include!(concat!(env!("OUT_DIR"), "/prompts.rs"));

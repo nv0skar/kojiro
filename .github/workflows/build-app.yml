@@ -2,9 +2,10 @@
 # dist-workspace.toml) beside its CLI archives: uploaded as `artifacts-*`, which dist's host job
 # puts into the release with everything else. Unsigned.
 #
-# - macOS (Apple silicon): Kojiro.app, as a .dmg and zipped (`cargo xtask bundle`);
-# - Linux (x86-64): a .deb and an AppImage (`cargo xtask bundle`);
-# - iOS: Kojiro.ipa (`cargo xtask ios`), to sign and sideload.
+# - macOS (Apple silicon): Kojiro.app, as a .dmg and zipped (`cargo universal bundle`);
+# - Linux (x86-64): a .deb and an AppImage (`cargo universal bundle`);
+# - iOS: Kojiro.ipa (`cargo universal ios`), to sign and sideload.
+# `cargo universal` is gpui_universal's packaging tool (github.com/nv0skar/gpui_universal).
 name: Build app
 
 on:
@@ -44,24 +45,20 @@ jobs:
                       libvulkan-dev libssl-dev libdbus-1-dev libfuse2 \
                       libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
 
-            # `mobile` builds against the crate `mobile-deps` fetches, so it's fetched before the cache
-            # reads that workspace.
-            - name: Fetch the iOS app's dependencies
-              if: matrix.target == 'aarch64-apple-ios'
-              run: cargo xtask mobile-deps
-
             - uses: Swatinem/rust-cache@v2
               with:
                   key: ${{ matrix.target }}
-                  workspaces: ${{ matrix.target == 'aarch64-apple-ios' && 'mobile' || '.' }}
+
+            - name: Install cargo universal
+              run: cargo install --locked --git https://github.com/nv0skar/gpui_universal cargo-universal
 
             - name: Bundle the app
               if: matrix.target != 'aarch64-apple-ios'
-              run: cargo xtask bundle
+              run: cargo universal -p kojiro bundle
 
             - name: Build the iOS app
               if: matrix.target == 'aarch64-apple-ios'
-              run: cargo xtask ios
+              run: cargo universal -p kojiro ios
 
             # One name scheme with dist's archives: kojiro-app-<target>.<format>, each with a .sha256.
             - name: Collect
@@ -71,11 +68,11 @@ jobs:
                   shopt -s nullglob
                   mkdir out
                   name=kojiro-app-${{ matrix.target }}
-                  for f in target/dist/*.dmg; do cp "$f" "out/$name.dmg"; done
-                  for f in target/dist/*.deb; do cp "$f" "out/$name.deb"; done
-                  for f in target/dist/*.AppImage; do cp "$f" "out/$name.AppImage"; done
-                  [ -d target/dist/Kojiro.app ] && ditto -c -k --keepParent target/dist/Kojiro.app "out/$name.app.zip"
-                  [ -f target/ios/Kojiro.ipa ] && cp target/ios/Kojiro.ipa "out/$name.ipa"
+                  for f in target/universal/bundle/*.dmg; do cp "$f" "out/$name.dmg"; done
+                  for f in target/universal/bundle/*.deb; do cp "$f" "out/$name.deb"; done
+                  for f in target/universal/bundle/*.AppImage; do cp "$f" "out/$name.AppImage"; done
+                  [ -d target/universal/bundle/Kojiro.app ] && ditto -c -k --keepParent target/universal/bundle/Kojiro.app "out/$name.app.zip"
+                  [ -f target/universal/ios/Kojiro.ipa ] && cp target/universal/ios/Kojiro.ipa "out/$name.ipa"
                   cd out
                   files=(*)
                   (( ${#files[@]} )) || { echo "nothing was bundled"; exit 1; }

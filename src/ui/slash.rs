@@ -3,13 +3,14 @@
 
 use gpui_kit::{
     component::{
-        ActiveTheme, Sizable, h_flex, v_flex,
+        ActiveTheme, Sizable, h_flex,
         button::{Button, ButtonVariants},
         menu::{DropdownMenu, PopupMenuItem},
     },
-    prelude::FluentBuilder,
     *,
 };
+
+use gpui_universal::input::popup::{Item as Row, Key};
 
 use super::Kojiro;
 use crate::{
@@ -63,101 +64,43 @@ impl Kojiro {
             s.set_value(text, window, cx);
             s.focus(window, cx);
         });
-        self.slash_open = false;
+        self.slash.open = false;
         cx.notify();
     }
 
     /// Tab / ↑ / ↓ while the popup is open.
     pub(super) fn slash_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.slash_open {
-            return false;
+        let items = if self.slash.open { self.slash_items(cx) } else { vec![] };
+        // A complete command (`/compact`) sends on Enter; a partial one (`/comp`) completes.
+        if key == "enter" && !items.is_empty() {
+            let typed = self.input.read(cx).value().trim().trim_start_matches('/').to_string();
+            if items.iter().any(|i| i.name == typed) {
+                return false;
+            }
         }
-        let items = self.slash_items(cx);
-        if items.is_empty() {
-            return false;
-        }
-        match key {
-            "down" => self.slash_sel = (self.slash_sel + 1) % items.len(),
-            "up" => self.slash_sel = (self.slash_sel + items.len() - 1) % items.len(),
-            "tab" => {
-                let name = items[self.slash_sel.min(items.len() - 1)].name.clone();
+        match self.slash.key(key, items.len()) {
+            Key::Ignored => return false,
+            Key::Pick(i) => {
+                let name = items[i].name.clone();
                 self.complete_slash(&name, window, cx);
             }
-            "enter" => {
-                // A complete command (`/compact`) sends; a partial one (`/comp`) completes.
-                let typed = self.input.read(cx).value().trim().trim_start_matches('/').to_string();
-                if items.iter().any(|i| i.name == typed) {
-                    return false;
-                }
-                let name = items[self.slash_sel.min(items.len() - 1)].name.clone();
-                self.complete_slash(&name, window, cx);
-            }
-            "escape" => self.slash_open = false,
-            _ => return false,
+            Key::Handled => {}
         }
         cx.notify();
         true
     }
 
     pub(super) fn slash_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.slash_open {
-            return None;
-        }
-        let items = self.slash_items(cx);
-        if items.is_empty() {
-            return None;
-        }
-        let t = cx.theme().clone();
-        let sel = self.slash_sel.min(items.len() - 1);
-        // Every match is reachable; only an 8-row window around the selection is drawn.
-        const ROWS: usize = 8;
-        let total = items.len();
-        let start = sel.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
-        // Floating popup above the prompt box, painted over the conversation.
-        Some(deferred(
-            v_flex()
-                .id("slash-popup")
-                .occlude()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_full()
-                .mb_2()
-                .p_1()
-                .rounded_lg()
-                .border_1()
-                .border_color(t.colors.border)
-                .bg(t.colors.muted)
-                .shadow_lg()
-                .overflow_hidden()
-                .on_scroll(cx.listener(move |v, e: &ScrollEvent, _, cx| {
-                    let dy = f32::from(e.delta.pixel_delta(px(20.)).y);
-                    if dy.abs() >= 1. {
-                        v.slash_sel = if dy < 0. { (v.slash_sel + 1).min(total - 1) } else { v.slash_sel.saturating_sub(1) };
-                        cx.notify();
-                    }
-                }))
-                .children(items.into_iter().enumerate().skip(start).take(ROWS).map(|(i, it)| {
-                    let name = it.name.clone();
-                    h_flex()
-                        .id(("slash", i))
-                        .gap_3()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_size(px(13.))
-                        .when(i == sel, |d| d.bg(t.colors.sidebar_accent))
-                        .hover(|s| s.bg(t.colors.sidebar_accent))
-                        .child(div().font_family(t.mono_font_family.clone()).text_color(t.colors.primary).child(format!("/{}", it.name)))
-                        .child(div().flex_1().truncate().text_color(t.colors.muted_foreground).child(it.description))
-                        .children(it.hint.map(|h| div().text_size(px(11.)).text_color(t.colors.muted_foreground).child(h)))
-                        .on_click(cx.listener(move |v, _, w, cx| v.complete_slash(&name, w, cx)))
-                }))
-                .child(div().px_2().pt_1().text_size(px(11.)).text_color(t.colors.muted_foreground).child(format!("{}/{total}{} · Tab to complete · ↑↓ to choose · Esc to close", sel + 1, if total > ROWS { " (scrolls)" } else { "" }))),
-        )
-        .with_priority(1)
-        .into_any_element())
+        let items = if self.slash.open { self.slash_items(cx) } else { return None };
+        let rows = items.iter().map(|it| {
+            let row = Row::new(format!("/{}", it.name)).mono().detail(it.description.clone());
+            match &it.hint {
+                Some(h) => row.hint(h.clone()),
+                None => row,
+            }
+        }).collect();
+        let names: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
+        self.slash.render("slash-popup", rows, "Tab to complete · ↑↓ to choose · Esc to close", cx, move |v, i, w, cx| v.complete_slash(&names[i], w, cx))
     }
 
     /// Agent modes / config options (ACP) or prompt presets (OpenAI), as compact dropdowns.

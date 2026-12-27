@@ -46,8 +46,8 @@ pub struct SideState {
     pub rename: Entity<InputState>,
     pub new_folder: Option<Entity<InputState>>,
     /// Chats picked for a batch action (⌘-click toggles, ⇧-click extends from `anchor`).
-    pub selected: Vec<Uuid>,
-    pub anchor: Option<Uuid>,
+    /// The chats picked with ⌘ and ⇧ (gpui_universal's desktop click rules).
+    pub sel: gpui_universal::lists::Selection<Uuid>,
     /// A press being held on a chat (long press opens its menu): the chat, where, and which press.
     pub hold: Option<(Uuid, Point<Pixels>, u64)>,
     pub presses: u64,
@@ -93,7 +93,7 @@ impl SideState {
             _ => {}
         });
         cx.on_release(|_, _| drop(fsub)).detach();
-        (Self { entries: Default::default(), focus: cx.focus_handle(), filter, filtering: false, collapsed: crate::store::Settings::load().collapsed.into_iter().collect(), renaming: None, rename, new_folder: None, selected: vec![], anchor: None, hold: None, presses: 0, held: false, scroll: UniformListScrollHandle::new() }, sub)
+        (Self { entries: Default::default(), focus: cx.focus_handle(), filter, filtering: false, collapsed: crate::store::Settings::load().collapsed.into_iter().collect(), renaming: None, rename, new_folder: None, sel: Default::default(), hold: None, presses: 0, held: false, scroll: UniformListScrollHandle::new() }, sub)
     }
 }
 
@@ -245,32 +245,15 @@ impl Kojiro {
     /// Plain click opens; ⌘-click (Ctrl elsewhere) toggles the chat in the selection; ⇧-click
     /// selects the range from the last picked chat.
     fn click_chat(&mut self, id: Uuid, m: Modifiers, cx: &mut Context<Self>) {
-        let side = &mut self.side;
-        if m.shift && let Some(a) = side.anchor {
-            let ids = self.visible_ids();
-            if let (Some(i), Some(j)) = (ids.iter().position(|x| *x == a), ids.iter().position(|x| *x == id)) {
-                for x in &ids[i.min(j)..=i.max(j)] {
-                    if !self.side.selected.contains(x) {
-                        self.side.selected.push(*x);
-                    }
-                }
-            }
-        } else if m.secondary(cx) {
-            match side.selected.iter().position(|x| *x == id) {
-                Some(i) => drop(side.selected.remove(i)),
-                None => side.selected.push(id),
-            }
-            side.anchor = Some(id);
-        } else {
-            side.selected.clear();
-            side.anchor = Some(id);
-            return self.open(Some(id), cx);
+        let visible = self.visible_ids();
+        match self.side.sel.click(id, &m, m.secondary(cx), &visible) {
+            gpui_universal::lists::Click::Open => self.open(Some(id), cx),
+            gpui_universal::lists::Click::Selected => cx.notify(),
         }
-        cx.notify();
     }
 
     pub(super) fn batch(&mut self, op: Batch, cx: &mut Context<Self>) {
-        let ids = self.side.selected.clone();
+        let ids = self.side.sel.ids.clone();
         match op {
             Batch::Pin => {
                 let on = !ids.iter().all(|id| self.chats.iter().any(|c| c.id == *id && c.pinned));
@@ -291,14 +274,14 @@ impl Kojiro {
                 self.flash(format!("Deleted {} chats", ids.len()), cx);
             }
         }
-        self.side.selected.clear();
+        self.side.sel.ids.clear();
         cx.notify();
     }
 
     /// Under the header while chats are selected: what can be done to all of them at once.
     fn batch_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.theme().clone();
-        let n = self.side.selected.len();
+        let n = self.side.sel.ids.len();
         let folders = self.set.folders.clone();
         let me = cx.entity();
         let act = |id: &'static str, icon: &'static str, tip: &'static str, op: Batch| {
@@ -318,9 +301,9 @@ impl Kojiro {
             }))
             .child(act("batch-export", "square.and.arrow.up", "Export as Markdown", Batch::Export))
             .child(Button::new("batch-delete").ghost().with_size(px(24.)).icon(sf("trash")).tooltip("Delete…")
-                .on_click(cx.listener(|v, _, window, cx| v.confirm_delete(v.side.selected.clone(), window, cx))))
+                .on_click(cx.listener(|v, _, window, cx| v.confirm_delete(v.side.sel.ids.clone(), window, cx))))
             .child(Button::new("batch-clear").ghost().with_size(px(24.)).icon(sf("xmark")).tooltip("Clear selection").on_click(cx.listener(|v, _, _, cx| {
-                v.side.selected.clear();
+                v.side.sel.ids.clear();
                 cx.notify();
             })))
             .into_any_element()
@@ -371,7 +354,7 @@ impl Kojiro {
         let t = cx.theme().clone();
         let id = c.id;
         let active = self.cur == Some(id);
-        let picked = self.side.selected.contains(&id);
+        let picked = self.side.sel.ids.contains(&id);
         // Generating here, or a harness session still being written (it updates as it goes).
         let live = self.live.as_ref().is_some_and(|l| l.chat == id) || c.running();
         if self.side.renaming == Some(id) {
@@ -698,7 +681,7 @@ impl Kojiro {
                             .child(Button::new("new-chat").ghost().with_size(px(24.)).icon(sf("plus")).tooltip("New chat (⌘N)").on_click(cx.listener(|v, _, _, cx| v.open(None, cx)))),
                     ),
             ))
-            .when(!self.side.selected.is_empty() && !phone, |d| d.child(self.batch_bar(cx)))
+            .when(!self.side.sel.ids.is_empty() && !phone, |d| d.child(self.batch_bar(cx)))
             .children(self.found.as_ref().filter(|_| !self.set.hide_found).map(|(_, label)| {
                 v_flex().mx(px(if phone { 16. } else { 8. })).mb_2().p(px(if phone { 12. } else { 8. })).gap_1p5()
                     .rounded(px(if phone { 12. } else { 6. })).bg(if phone { t.colors.muted } else { t.colors.sidebar_accent.opacity(0.5) })

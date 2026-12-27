@@ -12,7 +12,29 @@ repository.workspace = true
 [package.metadata.dist]
 dist = false
 
-# The app's code, as a library (the desktop binary and the mobile shell launch it). Not named
+# How `cargo universal` packages the app (gpui_universal's CLI): bundles, the .ipa, signing.
+[package.metadata.universal]
+name = "Kojiro"
+identifier = "dev.kojiro"
+ios-identifier = "dev.nv0skar.kojiro"
+bin = "kojiro_gui"
+icon = "assets/src/icon.svg"
+icon-small = "assets/src/icon-small.svg"
+description = "Native chat client"
+category = "productivity"
+appearance = "dark"
+info-plist = "assets/Info.plist"
+# The kernel runs in-process on iOS: no IPC.
+ios-default-features = false
+# The CLI, TUI and kernel ride in the bundle; `bundle --install` links it into ~/.local/bin.
+extra-binaries = [{ package = "kojiro-cli", bin = "kojiro", link = true }]
+
+[package.metadata.universal.usage]
+microphone = "Kojiro listens while you dictate a message."
+speech = "Kojiro turns your dictation into text, on this device when it can."
+local-network = "Kojiro reaches agents and models on your network (kojiro bridge, local servers)."
+
+# The app's code, as a library (`kojiro_gui` launches it on the desktop and iOS). Not named
 # `kojiro`: that is the CLI's binary, and their docs would land in the same place.
 [lib]
 name = "kojiro_app"
@@ -24,8 +46,7 @@ name = "kojiro_gui"
 path = "src/main.rs"
 
 [workspace]
-members = ["xtask", "cli", "commons"]
-exclude = ["mobile"]
+members = ["cli", "commons"]
 
 [workspace.package]
 description = "A native chat client for language models and coding agents."
@@ -39,6 +60,9 @@ ipc = ["kojiro-commons/ipc"]
 
 [dependencies]
 kojiro-commons = { path = "commons", default-features = false }
+# The cross-platform host, components and packaging (../gpui_universal; a git dependency once
+# it's published).
+gpui-universal = { path = "../gpui_universal/crates/universal", features = ["icons", "math", "webview", "bridge"] }
 anyhow = "1.0.105"
 base64 = "0.23.1"
 dirs = "7.0.0"

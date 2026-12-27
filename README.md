@@ -230,15 +230,15 @@ Before the mobile work, I split the project: everything that isn't UI (database,
   - a round ＋ button and a pill-shaped input that float over the conversation as glass;
   - animations that respect reduced motion.
 
-  The iOS and Android entry points live in `mobile`, written in Rust only: an Android `NativeActivity` and an iOS app delegate defined with `objc2`. They run on longbridge's `gpui-pre-mobile` backend. That crate pins an older gpui than ours, and the orchestrator didn't want third-party source in the repo. So `cargo xtask mobile-deps` downloads it from crates.io, checks its checksum, and bumps the version pins in `target/`.
+  The iOS app is the same `kojiro_gui` binary, started through [gpui_universal](https://github.com/nv0skar/gpui_universal), a crate split out of kojiro: its host (a Rust app delegate, the frame pump, the safe area and keyboard) runs gpui on its fork of longbridge's `gpui-pre-mobile`, ported to the gpui kojiro uses.
 
   The orchestrator also pointed out that iOS does allow spawning subprocesses (see LibTerm and LiveContainer), so kojiro doesn't gate agent spawning on iOS. It tries, and shows the OS error if it's refused.
 
-  **Where it stands:** the iOS app builds (`cargo xtask ios`: the iOS 18 SDK, an unsigned `.ipa`), after porting longbridge's backend to the current gpui with a patch kept in `mobile/`. It hasn't run on a device or simulator yet, because it isn't signed. Android hasn't been built.
+  **Where it stands:** the iOS app runs on an iPhone (`cargo universal ios`, then `sign --profile` and `device run`): chats, the drawer, the keyboard, SF Symbols, peer sync with the Mac. The orchestrator signed it with an Xcode development profile; releases ship it unsigned. Android hasn't been built.
 
 ## Packaging
 
-`cargo xtask bundle [--install]` builds a release, packages `Kojiro.app` and a `.dmg` with the `cargo-packager` library (on Linux, a `.deb` and an AppImage), and can install the app to /Applications. It replaced a shell script I wrote first, after the orchestrator asked for a Rust-native tool. The icon is a simple generated mark.
+`cargo universal bundle [--install]` (gpui_universal's packaging tool, configured under `[package.metadata.universal]` in `Cargo.toml`) builds a release, packages `Kojiro.app` and a `.dmg` with `cargo-packager` (on Linux, a `.deb` and an AppImage), puts the `kojiro` CLI inside, and can install the app to /Applications and link the CLI into `~/.local/bin`. It began as `cargo xtask bundle` here, after a shell script, and moved into gpui_universal with the rest of the cross-platform code. The icon is rendered from `assets/src/icon.svg`.
 
 **Linux desktops** (GNOME, KDE, COSMIC) were asked for with the understanding that I couldn't test them, and I haven't: the code is written and `kojiro-commons` and the CLI cross-build, but the app needs a Linux machine. Icons fall back from SF Symbols to the Lucide glyphs gpui-kit ships; window buttons appear in the desktop's order when the compositor asks for client-side decorations (GNOME), while KDE and COSMIC draw their own frame; shortcuts use Ctrl; screenshots go through the XDG portal; and a sandboxed agent runs under bubblewrap instead of macOS's `sandbox-exec`, with the same policy. Platform crates (`objc2`, `ashpd`, `notify`) are target-gated.
 
@@ -262,10 +262,9 @@ cargo run                          # desktop app (starts the kernel if it isn't 
 cargo run -p kojiro-cli -- kernel status   # the kernel (started if needed); `kernel stop` stops it
 cargo run -- --ui phone            # phone layout on desktop (or --ui tablet)
 cargo run -p kojiro-cli            # TUI;  cargo run -p kojiro-cli -- --help for the CLI
-cargo xtask bundle --install       # Kojiro.app + .dmg, installed to /Applications
-
-cargo xtask mobile-deps            # fetch the mobile backend into target/
-cd mobile && x build --platform android   # xbuild; unverified
+cargo universal bundle --install   # Kojiro.app + .dmg, installed to /Applications (cargo install cargo-universal from gpui_universal)
+cargo universal ios                # the iOS app and an unsigned .ipa
+cargo universal sign --profile <dev.mobileprovision> && cargo universal device run   # on your iPhone
 ```
 
 Shortcuts worth knowing: **⇧⌘L** command palette, **⌘L / ⇧⌘T** left and right panels, **⌘N** new chat, **⇧⌘F** search, **⌘,** settings, **⇧⌘I** image mode, **⌥⌘K** context breakdown.
@@ -276,9 +275,12 @@ Shortcuts worth knowing: **⇧⌘L** command palette, **⌘L / ⇧⌘T** left an
 src/       the gpui app (ui/: sidebar, thread, composer, tree, preview, files, dictation, settings, …)
 commons/   the kernel and its IPC, storage, ACP/OpenAI/MCP clients, import/export, scan, sync, bridge
 cli/       the `kojiro` binary: kernel, CLI and TUI
-mobile/    iOS/Android shell (outside the workspace)
-xtask/     bundling, the icon (`cargo xtask icon`, resvg) and the mobile backend fetch
-assets/    the icon (src/icon.svg, src/icon-small.svg → PNGs) and Info.plist additions
+assets/    the icon (src/icon.svg, src/icon-small.svg) and Info.plist additions
+```
+
+The cross-platform host, the iOS platform, packaging and the reusable UI pieces (themes, the command palette, the drawer, SF Symbols, TeX, webviews, report and tree views) live in [gpui_universal](https://github.com/nv0skar/gpui_universal), next to this repository.
+
+```
 ```
 
 ---

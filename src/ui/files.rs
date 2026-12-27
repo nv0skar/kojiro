@@ -3,7 +3,7 @@
 //! read only when asked for (right-click › Read, on a file, a folder or the whole root).
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     time::{Duration, Instant},
 };
 
@@ -78,7 +78,7 @@ impl FilesView {
         let items = self.data.iter().map(|(r, files)| {
             let id: SharedString = format!("r:{}", r.name).into();
             let open = self.open.get(&id).copied().unwrap_or(true);
-            TreeItem::new(id, r.name.clone()).children(level(&r.name, "", &files.iter().collect::<Vec<_>>(), &self.open)).expanded(open)
+            TreeItem::new(id, r.name.clone()).children(gpui_universal::lists::tree(&r.name, &files.iter().map(|f| (SharedString::from(f.id.to_string()), f.rel.clone())).collect::<Vec<_>>(), &self.open)).expanded(open)
         });
         let items: Vec<TreeItem> = items.collect();
         self.state.update(cx, |s, cx| s.set_items(items, cx));
@@ -96,29 +96,6 @@ fn done(f: &DocFile) -> bool {
     f.pages > 0 && f.read >= f.pages
 }
 
-/// One level of the tree under `prefix`: its folders (sorted), then its files.
-fn level(root: &str, prefix: &str, files: &[&DocFile], open: &HashMap<SharedString, bool>) -> Vec<TreeItem> {
-    let mut folders: BTreeMap<&str, Vec<&DocFile>> = BTreeMap::new();
-    let mut here = vec![];
-    for f in files {
-        let rest = f.rel[prefix.len()..].trim_start_matches('/');
-        match rest.split_once('/') {
-            Some((dir, _)) => folders.entry(dir).or_default().push(f),
-            None => here.push(*f),
-        }
-    }
-    let mut out: Vec<TreeItem> = folders
-        .into_iter()
-        .map(|(dir, inside)| {
-            let path = if prefix.is_empty() { dir.to_string() } else { format!("{prefix}/{dir}") };
-            let id: SharedString = format!("d:{root}\t{path}").into();
-            let is_open = open.get(&id).copied().unwrap_or(false);
-            TreeItem::new(id, dir.to_string()).children(level(root, &path, &inside, open)).expanded(is_open)
-        })
-        .collect();
-    out.extend(here.into_iter().map(|f| TreeItem::new(format!("f:{}", f.id), f.rel.rsplit('/').next().unwrap_or(&f.rel).to_string())));
-    out
-}
 
 impl Kojiro {
     pub(super) fn on_file_menu(&mut self, a: &FileMenu, window: &mut Window, cx: &mut Context<Self>) {

@@ -57,7 +57,7 @@ An HTML, SVG or Mermaid block gets a ▶ button that opens it in the right panel
 
 The same views are arranged per form factor. Desktop and tablet use the split layout. On a phone the app opens on the conversation; the chat list is a drawer (☰ or a swipe right) with search and New chat, a long press on a message opens its menu, and the tree, previews and settings are pushed screens.
 
-Try them on the desktop with `kojiro_gui --ui phone` or `--ui tablet` (or `KOJIRO_UI=phone`). The iOS build (`cargo xtask ios`) is unsigned and hasn't run on a device yet; Android hasn't been built.
+Try them on the desktop with `kojiro_gui --ui phone` or `--ui tablet` (or `KOJIRO_UI=phone`). The iOS build (`cargo universal ios`, then `cargo universal sign --profile …` and `device run`) runs on an iPhone; releases ship it unsigned; Android hasn't been built.
 
 ## Linux
 

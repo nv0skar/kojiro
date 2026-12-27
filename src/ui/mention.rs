@@ -8,16 +8,28 @@
 use std::ops::Range;
 
 use gpui_kit::{
-    base::input::{InlineToken, InlineTokenClickEvent, InlineTokenContext, InlineTokenSpan, InputContent},
-    component::{ActiveTheme, Sizable, h_flex, v_flex},
-    prelude::FluentBuilder,
+    base::input::{InlineToken, InlineTokenClickEvent, InlineTokenContext},
     *,
 };
 use uuid::Uuid;
 
 use super::{Kojiro, sf::sf};
 
-pub use kojiro_commons::prompt::{reference, spans};
+use gpui_universal::input::{popup::{Item as Row, Key}, tokens};
+
+/// The Markdown for a reference: `@[label](kojiro://kind/id)`.
+pub fn reference(kind: &str, id: Uuid, label: &str) -> String {
+    tokens::reference("kojiro", kind, id, label)
+}
+
+/// The id (`chat:<uuid>`, `doc:<uuid>`) of a `kojiro://` link in the prompt.
+fn reference_id(url: &str) -> Option<String> {
+    if !url.starts_with("kojiro://") {
+        return None;
+    }
+    let (kind, id, _) = crate::store::Ref::links(url).pop()?;
+    Some(format!("{kind}:{id}"))
+}
 
 /// One `@` completion.
 pub struct Item {
@@ -62,12 +74,11 @@ impl Kojiro {
     /// Re-reads the `@` popup's state after an edit (and the file list, once it's needed).
     pub(super) fn mention_changed(&mut self, cx: &mut Context<Self>) {
         let open = self.mention_query(cx).is_some();
-        if open && !self.mention_open {
+        if open && !self.mention.open {
             self.files_view.refresh(false, cx);
         }
-        if open != self.mention_open || open {
-            self.mention_open = open;
-            self.mention_sel = 0;
+        if open != self.mention.open || open {
+            (self.mention.open, self.mention.sel) = (open, 0);
             cx.notify();
         }
     }
@@ -84,7 +95,7 @@ impl Kojiro {
             }
             s.focus(window, cx);
         });
-        self.mention_open = false;
+        self.mention.open = false;
         self.decorate(window, cx);
         cx.notify();
     }
@@ -110,23 +121,15 @@ impl Kojiro {
 
     /// Tab / Enter / ↑ / ↓ / Esc while the `@` popup is open.
     pub(super) fn mention_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.mention_open {
-            return false;
-        }
-        let items = self.mention_items(cx);
-        if items.is_empty() {
-            return false;
-        }
-        match key {
-            "down" => self.mention_sel = (self.mention_sel + 1) % items.len(),
-            "up" => self.mention_sel = (self.mention_sel + items.len() - 1) % items.len(),
-            "tab" | "enter" => {
-                let it = &items[self.mention_sel.min(items.len() - 1)];
+        let items = if self.mention.open { self.mention_items(cx) } else { vec![] };
+        match self.mention.key(key, items.len()) {
+            Key::Ignored => return false,
+            Key::Pick(i) => {
+                let it = &items[i];
                 let (kind, id, label) = (it.kind, it.id, it.label.clone());
                 self.complete_mention(kind, id, &label, window, cx);
             }
-            "escape" => self.mention_open = false,
-            _ => return false,
+            Key::Handled => {}
         }
         cx.notify();
         true
@@ -135,42 +138,9 @@ impl Kojiro {
     /// Re-derives the prompt's tokens after an edit; a markdown token removed whole (backspace)
     /// comes back as its raw text minus the last character, so it can be edited.
     pub(super) fn decorate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.decorating {
-            return;
-        }
-        self.decorating = true;
-        let (text, caret) = { let s = self.input.read(cx); (s.value().to_string(), s.cursor()) };
-        let (prev_text, prev) = std::mem::take(&mut self.composer_prev);
-        let unwrapped = prev.iter().filter(|p| p.token().id().starts_with("md:")).find_map(|p| {
-            let r = p.range();
-            (caret == r.start && prev_text.len() == text.len() + r.len() && text.get(..r.start) == prev_text.get(..r.start) && text.get(r.start..) == prev_text.get(r.end..)).then(|| {
-                let raw = &prev_text[r.clone()];
-                let raw = &raw[..raw.len() - raw.chars().last().map_or(0, char::len_utf8)];
-                (format!("{}{raw}{}", &prev_text[..r.start], &prev_text[r.end..]), r.start + raw.len())
-            })
-        });
-        if let Some((value, at)) = unwrapped {
-            self.input.update(cx, |s, cx| {
-                s.set_value(value, window, cx);
-                s.set_selected_range(at..at, cx);
-            });
-        }
-        let (text, caret) = { let s = self.input.read(cx); (s.value().to_string(), s.cursor()) };
         let commands: Vec<String> = self.command_names(cx);
-        let found = spans(&text, caret, &|n| commands.iter().any(|c| c == n));
-        let mut content = InputContent::new(text.clone());
-        for s in found {
-            let token = InlineToken::new(s.id, text[s.range.clone()].to_string()).with_label(s.label);
-            if let Ok(c) = content.clone().with_token(s.range, token) {
-                content = c;
-            }
-        }
-        let tokens = self.input.update(cx, |s, cx| {
-            s.set_tokens(content, cx).ok();
-            s.tokens().to_vec()
-        });
-        self.composer_prev = (text, tokens);
-        self.decorating = false;
+        let input = self.input.clone();
+        self.tokens.decorate(&input, &|n| commands.iter().any(|c| c == n), &reference_id, window, cx);
     }
 
     /// A click on a token: a reference opens; a markdown span turns back into raw text.
@@ -185,107 +155,25 @@ impl Kojiro {
             return cx.notify();
         }
         if kind.starts_with("md:") {
-            self.input.update(cx, |s, cx| {
-                let tokens: Vec<InlineTokenSpan> = s.tokens().iter().filter(|t| t.range() != range).cloned().collect();
-                let mut content = InputContent::new(s.value());
-                for t in tokens {
-                    if let Ok(c) = content.clone().with_token(t.range(), t.token().clone()) {
-                        content = c;
-                    }
-                }
-                s.set_tokens(content, cx).ok();
-                let at = range.end.saturating_sub(1);
-                s.set_selected_range(at..at, cx);
-                s.focus(window, cx);
-            });
-            let s = self.input.read(cx);
-            self.composer_prev = (s.value().to_string(), s.tokens().to_vec());
+            let input = self.input.clone();
+            self.tokens.unwrap(&input, range, window, cx);
         }
     }
 
     pub(super) fn mention_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.mention_open {
-            return None;
-        }
-        let items = self.mention_items(cx);
-        let t = cx.theme().clone();
-        let sel = self.mention_sel.min(items.len().saturating_sub(1));
-        const ROWS: usize = 8;
-        let total = items.len();
-        let start = sel.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
-        Some(
-            deferred(
-                v_flex()
-                    .id("mention-popup")
-                    .occlude()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_full()
-                    .mb_2()
-                    .p_1()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(t.colors.border)
-                    .bg(t.colors.muted)
-                    .shadow_lg()
-                    .overflow_hidden()
-                    .when(items.is_empty(), |d| d.child(div().px_2().py_1().text_size(px(12.)).text_color(t.colors.muted_foreground).child("No chat or indexed document matches")))
-                    .children(items.into_iter().enumerate().skip(start).take(ROWS).map(|(i, it)| {
-                        let (kind, id, label) = (it.kind, it.id, it.label.clone());
-                        h_flex()
-                            .id(("mention", i))
-                            .gap_2()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_size(px(13.))
-                            .when(i == sel, |d| d.bg(t.colors.sidebar_accent))
-                            .hover(|s| s.bg(t.colors.sidebar_accent))
-                            .child(sf(if kind == "chat" { "bubble.left" } else { "doc.text" }).with_size(px(14.)).text_color(t.colors.primary))
-                            .child(div().flex_shrink_0().max_w(relative(0.55)).truncate().child(it.label))
-                            .child(div().flex_1().truncate().text_size(px(11.5)).text_color(t.colors.muted_foreground).child(it.detail))
-                            .on_click(cx.listener(move |v, _, w, cx| v.complete_mention(kind, id, &label, w, cx)))
-                    }))
-                    .child(div().px_2().pt_1().text_size(px(11.)).text_color(t.colors.muted_foreground).child("@ a chat or a document · Tab or Enter to insert · Esc to close")),
-            )
-            .with_priority(1)
-            .into_any_element(),
-        )
+        let items = if self.mention.open { self.mention_items(cx) } else { return None };
+        let rows = items.iter().map(|it| Row::new(it.label.clone()).detail(it.detail.clone()).icon(sf(if it.kind == "chat" { "bubble.left" } else { "doc.text" }))).collect();
+        let picks: Vec<(&'static str, Uuid, String)> = items.iter().map(|it| (it.kind, it.id, it.label.clone())).collect();
+        self.mention.render("mention-popup", rows, "@ a chat or a document · Tab or Enter to insert · Esc to close", cx, move |v, i, w, cx| {
+            let (kind, id, label) = &picks[i];
+            v.complete_mention(kind, *id, label, w, cx);
+        })
     }
 }
 
-/// How a token looks in the prompt.
+/// How a token looks in the prompt: references as chips with their kind's symbol.
 pub fn render_token(ctx: &InlineTokenContext, cx: &App) -> AnyElement {
-    let t = cx.theme();
-    let (id, label) = (ctx.token().id().to_string(), ctx.token().label().to_string());
-    let base = h_flex().h(ctx.line_height()).max_w(ctx.available_width()).items_center().when(ctx.is_selected(), |d| d.bg(t.colors.selection));
-    let el = match id.split_once(':').map_or(id.as_str(), |(k, _)| k) {
-        "chat" | "doc" => base
-            .gap_1()
-            .px_1()
-            .rounded_md()
-            .bg(t.colors.primary.opacity(0.14))
-            .text_color(t.colors.primary)
-            .child(sf(if id.starts_with("chat") { "bubble.left" } else { "doc.text" }).with_size(px(12.)))
-            .child(div().truncate().child(label)),
-        "cmd" => base.font_family(t.mono_font_family.clone()).text_color(t.colors.primary).child(label),
-        _ => match id.as_str() {
-            "md:code" => base.px_1().rounded_sm().bg(t.colors.muted).font_family(t.mono_font_family.clone()).child(label),
-            // Explicit runs: the input's own text style would win over an inherited weight.
-            "md:bold" => base.child(styled(label, HighlightStyle { font_weight: Some(FontWeight::BOLD), ..Default::default() })),
-            "md:italic" => base.child(styled(label, HighlightStyle { font_style: Some(FontStyle::Italic), ..Default::default() })),
-            "md:strike" => base.text_color(t.colors.muted_foreground).child(styled(label, HighlightStyle { strikethrough: Some(StrikethroughStyle { thickness: px(1.), color: None }), ..Default::default() })),
-            _ => base.text_color(t.colors.primary).underline().child(label),
-        },
-    };
-    el.into_any_element()
-}
-
-fn styled(label: String, style: HighlightStyle) -> StyledText {
-    let n = label.len();
-    StyledText::new(label).with_highlights([(0..n, style)])
+    tokens::render(ctx, cx, |kind| Some(sf(if kind == "chat" { "bubble.left" } else { "doc.text" })))
 }
 
 /// The click handler for the composer's tokens.

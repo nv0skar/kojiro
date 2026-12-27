@@ -1,28 +1,28 @@
-//! kojiro GUI (gpui) as a library: desktop's `main.rs` calls [`run`]; the iOS/Android shell
-//! (`mobile`) hands its platform to [`launch`]. All non-UI logic lives in
-//! `kojiro-commons`, re-exported so UI code keeps its `crate::store` / `crate::acp` / … paths.
+//! kojiro GUI (gpui) as a library: `kojiro_gui`'s `main` calls [`run`] on every platform (the
+//! desktop, and iOS through gpui_universal's host). All non-UI logic lives in `kojiro-commons`,
+//! re-exported so UI code keeps its `crate::store` / `crate::acp` / … paths.
 
 pub use kojiro_commons::{acp, adopt_login_path, db, io, llm, mcp, skills, store};
 
 mod ui;
 
-pub use ui::set_safe_area;
-
-/// Start the UI on an already-constructed gpui application (any platform backend). The kernel
-/// runs in-process there (no `ipc` feature).
-pub fn launch(app: gpui_kit::Application) {
-    if let Err(e) = ui::connect() {
-        eprintln!("kojiro: kernel: {e:#}");
-    }
-    ui::launch(app)
+/// The app (`kojiro_gui`, on the desktop and on iOS). On the desktop also `kojiro_gui mcp` for the
+/// settings MCP server, and `kojiro_gui kernel`, which the app runs when no kernel is up (the CLI's
+/// `kojiro kernel` is the same kernel). On iOS the kernel runs in-process.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub fn run() -> anyhow::Result<()> {
+    ui::run()
 }
 
+/// See the mobile `run` above.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-/// Desktop entry (`kojiro_gui`). Also `kojiro_gui mcp` for the settings MCP server, and
-/// `kojiro_gui kernel`, which the app runs when no kernel is up (the CLI's `kojiro kernel` is the
-/// same kernel).
 pub fn run() -> anyhow::Result<()> {
     adopt_login_path();
+    // `KOJIRO_UI=phone` (documented) is gpui_universal's `GPUI_UNIVERSAL_UI`.
+    if let Some(ui) = std::env::var_os("KOJIRO_UI").filter(|_| std::env::var_os("GPUI_UNIVERSAL_UI").is_none()) {
+        // SAFETY: first thing in `main`, before any other thread exists.
+        unsafe { std::env::set_var("GPUI_UNIVERSAL_UI", ui) };
+    }
     match std::env::args().nth(1).as_deref() {
         Some("mcp") => return tokio::runtime::Runtime::new()?.block_on(mcp::serve()),
         #[cfg(feature = "ipc")]

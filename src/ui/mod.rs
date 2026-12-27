@@ -38,16 +38,15 @@ use gpui_kit::{
         menu::{DropdownMenu, PopupMenuItem},
         message_scroller::{MessageScroller, MessageScrollerState},
         text::{TextView, TextViewState},
-        theme::{Theme, ThemeMode},
     },
     *,
 };
-use gpui_kit::{base::{ElementExt as _, InteractiveElementExt, Selectable}, prelude::FluentBuilder};
+use gpui_kit::{base::{ElementExt as _, Selectable}, prelude::FluentBuilder};
 use uuid::Uuid;
 
 use crate::{
     llm::Ev,
-    store::{Attachment, Chat, Msg, Palette, Role, Settings, hex, now},
+    store::{Attachment, Chat, Msg, Role, Settings, now},
 };
 use kojiro_commons::{
     client::Link,
@@ -55,26 +54,12 @@ use kojiro_commons::{
 };
 
 gpui_kit::assets::icon_assets!(ExtraIcons, [Reply, Pencil, GitBranch, Paperclip, Image, X, MessageSquare, CornerDownLeft]);
-// Lucide stand-ins for SF Symbols off Apple platforms (see `sf::lucide`).
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-gpui_kit::assets::icon_assets!(SfStandIns, [
-    X, Plus, Folder, FolderPlus, Copy, Search, Inbox, ChevronRight, ChevronLeft, ChevronDown, GitBranch, Image, Settings,
-    PanelLeft, PanelRight, Paperclip, MessageSquare, Reply, Pin, Ellipsis, ArrowUp, RotateCw, Trash, SquarePen, CornerDownLeft,
-    CopyPlus, SquarePlay, Pencil, Info, TriangleAlert, Check, Maximize2, Share, Circle, TextCursor, Terminal, FileText, Globe,
-    Users, Brain, ArrowRight, LibraryBig, Mic, CircleStop, Menu, ListIndentIncrease, TextSearch,
-]);
 
-/// Component icons + the few extra Lucide glyphs we use.
-struct AppAssets;
-impl AssetSource for AppAssets {
+/// gpui-kit's assets plus the few extra Lucide glyphs used directly; `gpui_universal::icons::Assets`
+/// serves the SF Symbols (and their Lucide stand-ins off Apple platforms) in front of them.
+struct KitAssets;
+impl AssetSource for KitAssets {
     fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
-        if let Some(svg) = sf::load(path) {
-            return Ok(Some(svg));
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        if let Some(b) = SfStandIns.load(path)? {
-            return Ok(Some(b));
-        }
         match ExtraIcons.load(path)? {
             Some(b) => Ok(Some(b)),
             None => gpui_kit::assets::Assets.load(path),
@@ -172,7 +157,7 @@ struct CmdOut {
     running: bool,
     /// The output as it came, and its structure (`report::parse`) once it's done.
     raw: String,
-    blocks: Vec<kojiro_commons::report::Block>,
+    blocks: Vec<gpui_universal::views::report::Block>,
     /// Show the Markdown instead of the structured view.
     show_raw: bool,
 }
@@ -258,34 +243,20 @@ pub struct Kojiro {
     /// The active provider's agent (when it is one; the kernel holds the connection) and its state.
     acp: Option<Agent>,
     /// Slash-command popup state.
-    slash_open: bool,
-    slash_sel: usize,
+    /// The `/` and `@` completion popups.
+    slash: gpui_universal::input::popup::Popup,
     /// The `@` popup (chats and documents to reference).
-    mention_open: bool,
-    mention_sel: usize,
+    mention: gpui_universal::input::popup::Popup,
     /// What was selected when a message's menu opened (its Reply quotes it).
     menu_quote: Option<String>,
-    /// The prompt as last decorated (text and tokens), and a guard against re-entry.
-    composer_prev: (String, Vec<gpui_kit::base::input::InlineTokenSpan>),
-    decorating: bool,
+    /// The prompt's live tokens (references, the command, finished Markdown).
+    tokens: gpui_universal::input::tokens::Live,
     acp_state: crate::acp::AgentState,
     /// Form factor (desktop / tablet / phone) and, on phones, the screen on top of the stack.
     form: form::Form,
     screen: form::Screen,
-    /// Phone: the chat list drawer, 0 closed … 1 open (between while a swipe drags it); where it
-    /// was last drawn; and the settle toward `drawer` in progress (from where, since when).
-    drawer: f32,
-    drawer_shown: f32,
-    drawer_settle: Option<Settle>,
-    /// A finger pan is in progress (from its `Started` until it lifts), and the drawer's position
-    /// when it took hold.
-    swipe_armed: bool,
-    swipe_base: f32,
-    /// The finger's speed (drawer widths per second, smoothed) and when it last moved.
-    swipe_vel: f32,
-    swipe_at: Option<std::time::Instant>,
-    /// The horizontal swipe in progress, in pixels.
-    swipe: Option<f32>,
+    /// Phone: the chat list drawer (gpui_universal's: follows the finger, springs where thrown).
+    drawer: gpui_universal::touch::Drawer,
     /// Phone: a press held on a message (its menu opens after a moment): message, where, press.
     msg_hold: Option<(Uuid, Point<Pixels>, u64)>,
     msg_presses: u64,
@@ -352,124 +323,36 @@ enum Cmd {
 }
 
 fn age(t: u64) -> &'static str {
-    match now().saturating_sub(t) / 86_400 {
-        0 => "Today",
-        1 => "Yesterday",
-        2..7 => "Previous 7 days",
-        7..30 => "Previous 30 days",
-        _ => "Older",
-    }
+    gpui_universal::lists::section(t, now())
 }
 
 fn ago(t: u64) -> String {
-    match now().saturating_sub(t) {
-        0..60 => "now".into(),
-        s @ 60..3600 => format!("{}m", s / 60),
-        s @ 3600..86_400 => format!("{}h", s / 3600),
-        s => format!("{}d", s / 86_400),
-    }
-}
-
-/// Linear blend of two 0xRRGGBB colours.
-fn mix(a: u32, b: u32, t: f32) -> u32 {
-    let ch = |c: u32, s: u32| ((c >> s) & 0xff) as f32;
-    [16, 8, 0].iter().fold(0, |acc, &s| acc | (((ch(a, s) * (1. - t) + ch(b, s) * t).round() as u32) << s))
+    gpui_universal::lists::ago(t, now())
 }
 
 /// Derive the whole theme from the five palette colours; fonts from settings.
 pub fn apply_theme(set: &Settings, cx: &mut App) {
-    Theme::change(ThemeMode::Dark, None, cx);
-    let (p, f) = (&set.palette, set.fonts.clone());
-    let d = Palette::default();
-    let (base, accent, editor, panel, text) =
-        (hex(&p.base, hex(&d.base, 0)), hex(&p.accent, hex(&d.accent, 0)), hex(&p.editor, hex(&d.editor, 0)), hex(&p.panel, hex(&d.panel, 0)), hex(&p.text, hex(&d.text, 0)));
-    math::INK.store(text, std::sync::atomic::Ordering::Relaxed);
-    math::WEIGHT.store(f.weight as u32, std::sync::atomic::Ordering::Relaxed);
-    Theme::update(cx, |t| {
-        let c = &mut t.colors;
-        c.background = rgb(editor).into();
-        c.foreground = rgb(text).into();
-        c.muted = rgb(panel).into();
-        c.muted_foreground = rgb(mix(text, editor, 0.42)).into();
-        c.border = rgb(mix(panel, text, 0.10)).into();
-        c.primary = rgb(accent).into();
-        c.primary_foreground = rgb(editor).into();
-        c.sidebar = rgb(mix(editor, panel, 0.55)).into();
-        c.sidebar_foreground = rgb(mix(text, editor, 0.15)).into();
-        c.sidebar_accent = rgb(mix(panel, base, 0.45)).into();
-        c.sidebar_accent_foreground = rgb(text).into();
-        c.sidebar_border = rgb(mix(panel, editor, 0.3)).into();
-        c.sidebar_primary = rgb(accent).into();
-        c.selection = rgb(mix(editor, accent, 0.35)).into();
-        c.title_bar = rgb(editor).into();
-        c.title_bar_border = rgb(editor).into();
-        t.font_family = f.ui.into();
-        t.mono_font_family = f.mono.into();
-        t.font_size = px(set.layout.ui_size);
-        t.mono_font_size = px(set.fonts.mono_size);
-    });
+    let (p, f) = (&set.palette, &set.fonts);
+    let seed = gpui_universal::theme::Seed::from_hex(&p.base, &p.accent, &p.editor, &p.panel, &p.text);
+    // The chosen families first, then gpui_universal's fallbacks (for Linux and iOS).
+    let d = gpui_universal::theme::Fonts::default();
+    let fonts = gpui_universal::theme::Fonts {
+        ui: std::iter::once(f.ui.clone()).chain(d.ui).collect(),
+        mono: std::iter::once(f.mono.clone()).chain(d.mono).collect(),
+        size: set.layout.ui_size,
+        mono_size: f.mono_size,
+    };
+    gpui_universal::theme::apply(&seed, &fonts, cx);
+    math::set_weight(f.weight);
 }
 
 
-/// macOS title-bar behaviour for our own strips: drag moves the window, double-click zooms/minimises
-/// (per system setting). Presses already handled by a button (default prevented) don't move it.
-/// Cheap "liquid glass": translucent light-to-dark fill, bright top rim (inset 1px highlight),
-/// faint border and a soft drop shadow. No backdrop blur (gpui would need an offscreen pass),
-/// so it costs nothing per frame. `lit`: focused — rim and glow pick up the accent.
-pub(crate) fn glass<E: Styled>(e: E, t: &gpui_kit::component::Theme, lit: bool) -> E {
-    // Frosted panel, cheaply: the panel colour at ~85% (text behind shows through faintly), a
-    // slightly lighter top edge, a hairline rim and a one-pixel inner highlight. gpui has no
-    // per-element backdrop blur, and faking one would need an offscreen pass every frame.
-    let white = hsla(0., 0., 1., 1.);
-    let m = t.colors.muted;
-    let (a0, a1) = if lit { (0.98, 0.96) } else { (0.9, 0.86) };
-    let top = Hsla { l: (m.l + 0.035).min(1.), a: a0, ..m };
-    e.bg(linear_gradient(180., linear_color_stop(top, 0.), linear_color_stop(Hsla { a: a1, ..m }, 1.)))
-        .border_1()
-        .border_color(if lit { t.colors.primary.opacity(0.42) } else { white.opacity(0.09) })
-        .shadow(vec![
-            BoxShadow { color: white.opacity(0.07), offset: point(px(0.), px(1.)), blur_radius: px(0.), spread_radius: px(0.), inset: true },
-            BoxShadow { color: hsla(0., 0., 0., 0.22), offset: point(px(0.), px(2.)), blur_radius: px(8.), spread_radius: px(-2.), inset: false },
-        ])
-}
-
-/// Liquid glass, as iOS 26 draws its floating controls, approximated: gpui has no backdrop blur,
-/// so no refraction either. What carries the look is a thin, translucent body with a diagonal
-/// sheen, a bright rim, a specular line along the top edge, a darker one along the bottom (the
-/// glass's thickness) and a soft shadow lifting it off the content.
-pub(crate) fn liquid<E: Styled>(e: E, t: &gpui_kit::component::Theme) -> E {
-    let (white, black) = (hsla(0., 0., 1., 1.), hsla(0., 0., 0., 1.));
-    let m = t.colors.muted;
-    // Nearly opaque: without a blur, text behind clear glass collides with text on it.
-    e.bg(linear_gradient(160., linear_color_stop(Hsla { l: (m.l + 0.08).min(1.), a: 0.93, ..m }, 0.), linear_color_stop(Hsla { a: 0.88, ..m }, 1.)))
-        .border_1()
-        .border_color(white.opacity(0.18))
-        .shadow(vec![
-            BoxShadow { color: white.opacity(0.32), offset: point(px(0.), px(1.)), blur_radius: px(0.), spread_radius: px(0.), inset: true },
-            BoxShadow { color: black.opacity(0.22), offset: point(px(0.), px(-1.)), blur_radius: px(1.), spread_radius: px(0.), inset: true },
-            BoxShadow { color: white.opacity(0.05), offset: point(px(0.), px(0.)), blur_radius: px(14.), spread_radius: px(-3.), inset: true },
-            BoxShadow { color: black.opacity(0.36), offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(-6.), inset: false },
-        ])
-}
-
-pub(crate) fn titlebar(el: Stateful<Div>) -> Stateful<Div> {
-    // Arm on press, move on the first drag: macOS only honours `performWindowDragWithEvent`
-    // while a drag event is current (same approach as gpui-component's TitleBar).
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    static ARMED: AtomicBool = AtomicBool::new(false);
-    el.on_mouse_down(MouseButton::Left, |_, window, _| ARMED.store(!window.default_prevented(), Relaxed))
-        .on_mouse_up(MouseButton::Left, |_, _, _| ARMED.store(false, Relaxed))
-        .on_mouse_move(|e: &MouseMoveEvent, window, _| {
-            if e.pressed_button == Some(MouseButton::Left) && ARMED.swap(false, Relaxed) {
-                window.start_window_move();
-            }
-        })
-        .on_double_click(|_, window, _| window.titlebar_double_click())
-}
+/// Frosted glass, liquid glass and the title-bar drag region: gpui_universal's.
+pub(crate) use gpui_universal::effects::{glass, liquid, titlebar};
 
 /// `\( \)` / `\[ \]` (common in model output and the archive) → `$ $` / `$$ $$`, which the math plugins render.
 pub(crate) fn tex(md: &str) -> String {
-    kojiro_commons::io::dollar_math(md)
+    math::dollar_math(md)
 }
 
 /// One-line preview of a message: markup characters dropped, whitespace collapsed.
@@ -545,9 +428,8 @@ impl Kojiro {
                     this.decorate(window, cx);
                     this.mention_changed(cx);
                     let slash = input.read(cx).value().starts_with('/');
-                    if slash || this.slash_open {
-                        this.slash_open = slash;
-                        this.slash_sel = 0;
+                    if slash || this.slash.open {
+                        (this.slash.open, this.slash.sel) = (slash, 0);
                         cx.notify();
                     }
                 }
@@ -615,25 +497,15 @@ impl Kojiro {
             form: form::Form::detect(),
             // Phones open on the conversation (the list is a drawer), like the Claude app.
             screen: form::Screen::Chat,
-            drawer: 0.,
-            drawer_shown: 0.,
-            drawer_settle: None,
-            swipe_armed: false,
-            swipe_base: 0.,
-            swipe_vel: 0.,
-            swipe_at: None,
-            swipe: None,
+            drawer: gpui_universal::touch::Drawer::new(),
             msg_hold: None,
             msg_presses: 0,
             settings_view: None,
             acp: None,
-            slash_open: false,
-            slash_sel: 0,
-            mention_open: false,
-            mention_sel: 0,
+            slash: Default::default(),
+            mention: Default::default(),
             menu_quote: None,
-            composer_prev: Default::default(),
-            decorating: false,
+            tokens: Default::default(),
             acp_state: Default::default(),
             ctx_total: 0,
             usage: Default::default(),
@@ -846,7 +718,7 @@ impl Kojiro {
             && let Ok(raw) = std::fs::read_to_string(&path)
         {
             let view = cx.new(|cx| TextViewState::markdown(&raw, cx));
-            let blocks = kojiro_commons::report::parse(&raw);
+            let blocks = gpui_universal::views::report::parse(&raw);
             self.cmd_out = Some(CmdOut { cmd: "/usage".into(), text: view, running: false, raw, blocks, show_raw: false });
             self.open_side(SideTab::Output);
         }
@@ -869,96 +741,14 @@ impl Kojiro {
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_view = None;
         self.screen = form::Screen::Chat;
-        (self.drawer, self.drawer_shown, self.drawer_settle) = (0., 0., None);
+        self.drawer = gpui_universal::touch::Drawer::new();
         cx.notify();
     }
 
     /// Opens (`true`) or closes the phone's chat drawer.
     pub(super) fn set_drawer(&mut self, open: bool, cx: &mut Context<Self>) {
-        self.settle_drawer(if open { 1. } else { 0. });
+        self.drawer.set_open(open);
         cx.notify();
-    }
-
-    /// Lets go of the drawer at `vel` (widths per second): it springs to where it was heading.
-    fn release_drawer(&mut self, open: bool, vel: f32, cx: &mut Context<Self>) {
-        self.set_drawer(open, cx);
-        if let Some(s) = self.drawer_settle.as_mut() {
-            s.vel = vel;
-        }
-    }
-
-    /// The drawer glides to `to` from wherever it's drawn (mid-swipe included), both ways.
-    fn settle_drawer(&mut self, to: f32) {
-        self.drawer = to;
-        self.swipe = None;
-        self.drawer_settle = (self.drawer_shown != to).then(|| Settle { from: self.drawer_shown, vel: 0., at: std::time::Instant::now() });
-    }
-
-    /// Where the drawer is this frame: the settle eased over 300 ms, asking for the next frame
-    /// until it lands.
-    fn drawer_now(&mut self, window: &mut Window) -> f32 {
-        let f = match self.drawer_settle {
-            Some(s) => match s.at_time(self.drawer, s.at.elapsed().as_secs_f32()) {
-                Some(x) => {
-                    window.request_animation_frame();
-                    x
-                }
-                None => {
-                    self.drawer_settle = None;
-                    self.drawer
-                }
-            },
-            None => self.drawer,
-        };
-        self.drawer_shown = f;
-        f
-    }
-
-    /// A horizontal swipe drags the drawer: right opens, left closes; it settles when the
-    /// gesture ends (past a third: open).
-    /// Only a finger drags it: a pan starts with `Started`, and the momentum scroll that follows a
-    /// fling (no `Started` of its own) would otherwise reopen or re-close it after it settled.
-    fn on_swipe(&mut self, e: &ScrollEvent, width: f32, cx: &mut Context<Self>) {
-        let ScrollDelta::Pixels(d) = e.delta else { return };
-        let (dx, dy) = (f32::from(d.x), f32::from(d.y));
-        match e.touch_phase {
-            TouchPhase::Started => (self.swipe_armed, self.swipe) = (true, None),
-            _ if !self.swipe_armed => return,
-            _ => {}
-        }
-        let ended = matches!(e.touch_phase, TouchPhase::Ended | TouchPhase::Cancelled);
-        if ended {
-            self.swipe_armed = false;
-        }
-        if self.swipe.is_none() && (ended || dx.abs() < dy.abs() * 1.5 || dx.abs() < 2.) {
-            return; // vertical: the thread's scroll
-        }
-        let panel = width * 0.86;
-        let now = std::time::Instant::now();
-        if self.swipe.is_none() {
-            // Where the drawer was when the finger took it (mid-glide included).
-            (self.swipe_base, self.drawer_settle, self.swipe_vel, self.swipe_at) = (self.drawer_shown, None, 0., Some(now));
-        }
-        if !ended && let Some(last) = self.swipe_at {
-            let dt = now.duration_since(last).as_secs_f32().max(1. / 240.);
-            self.swipe_vel = 0.6 * (dx / panel / dt) + 0.4 * self.swipe_vel;
-            self.swipe_at = Some(now);
-        }
-        let acc = self.swipe.unwrap_or(0.) + dx;
-        self.swipe = Some(acc);
-        let frac = (self.swipe_base + acc / panel).clamp(0., 1.);
-        if ended {
-            // Where the throw would carry it (UIScrollView's projection, normal deceleration)
-            // decides the side; the spring then starts at the finger's speed.
-            let vel = self.swipe_vel;
-            let open = frac + vel * 0.998 / (1. - 0.998) / 1000. > 0.5;
-            self.drawer_shown = frac;
-            self.release_drawer(open, vel, cx);
-        } else {
-            self.drawer = frac;
-            self.drawer_settle = None;
-            cx.notify();
-        }
     }
 
     /// Phone back navigation: side/settings → chat → list.
@@ -1004,7 +794,7 @@ impl Kojiro {
     fn open(&mut self, id: Option<Uuid>, cx: &mut Context<Self>) {
         self.activate(id.map_or(Tab::Draft, Tab::Chat), cx);
         self.screen = form::Screen::Chat;
-        self.settle_drawer(0.); // picking a chat closes the list
+        self.drawer.set_open(false); // picking a chat closes the list
     }
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1484,7 +1274,7 @@ impl Kojiro {
                     c.text.update(cx, |s, cx| s.push_str(&format!("\n\n**Error:** {e:#}"), cx));
                 }
                 c.running = false;
-                c.blocks = kojiro_commons::report::parse(&c.raw);
+                c.blocks = gpui_universal::views::report::parse(&c.raw);
                 cx.notify();
             }
             _ => {}
@@ -1602,7 +1392,7 @@ impl Kojiro {
                     .text_size(px(13.)).child(if c.running || c.blocks.is_empty() || c.show_raw {
                         TextView::new(&c.text).selectable(true).into_any_element()
                     } else {
-                        report_view(&c.blocks, cx)
+                        gpui_universal::views::report::view(&c.blocks, cx)
                     }))
                 .into_any_element(),
         )
@@ -1671,7 +1461,7 @@ impl Kojiro {
                 .on_ok(move |_, _, cx| {
                     e.update(cx, |v, cx| {
                         if ids.len() > 1 {
-                            v.side.selected = ids.clone();
+                            v.side.sel.ids = ids.clone();
                             v.batch(sidebar::Batch::Delete, cx);
                         } else {
                             ids.iter().for_each(|id| v.delete(*id, cx));
@@ -1833,13 +1623,19 @@ impl Kojiro {
         let state = cx.new(|cx| CommandState::new(window, cx));
         state.update(cx, |s, cx| s.focus(window, cx));
         let e = cx.entity();
-        window.open_dialog(cx, move |d, _, _| {
-            let (e, list) = (e.clone(), entries.clone());
+        // Ranked here with gpui_universal's fuzzy matcher (nucleo); gpui-kit's filter only does substrings.
+        let shown = std::rc::Rc::new(std::cell::RefCell::new(Vec::<usize>::new()));
+        window.open_dialog(cx, move |d, _, cx| {
+            let query = state.read(cx).query(cx);
+            *shown.borrow_mut() = gpui_universal::commands::rank(&query, entries.iter().map(|(l, ..)| l.as_ref()));
+            let order = shown.borrow().clone();
+            let (e, list, shown) = (e.clone(), entries.clone(), shown.clone());
             d.w(px(600.)).p_0().child(
                 Command::new(&state)
                     .placeholder("Type a command or search chats…")
                     .max_h(px(440.))
-                    .items(entries.iter().map(|(label, icon, key, _)| {
+                    .filterable(false)
+                    .items(order.iter().map(|&i| &entries[i]).map(|(label, icon, key, _)| {
                         let (l, ic, k) = (label.clone(), icon.clone(), *key);
                         CommandItem::new().label(label.clone()).child(move |_, cx| {
                             h_flex().w_full().gap_2().items_center()
@@ -1849,7 +1645,8 @@ impl Kojiro {
                         })
                     }))
                     .on_confirm(move |ix, window, cx| {
-                        let cmd = list[ix.row].3.clone();
+                        let Some(&i) = shown.borrow().get(ix.row) else { return };
+                        let cmd = list[i].3.clone();
                         window.close_dialog(cx);
                         e.update(cx, |v, cx| v.run(cmd, window, cx));
                     }),
@@ -2146,7 +1943,7 @@ impl Kojiro {
         // padding sets its width. Phones: clear the home indicator / bottom inset.
         let card = v_flex().w_full().p(px(6.)).gap_1().rounded(px(if phone { 24. } else { 18. }));
         let card = if phone { liquid(card, &t).when(focused, |d| d.border_color(t.colors.primary.opacity(0.45))) } else { glass(card, &t, focused) };
-        div().w_full().px(relative(pad)).pb(px(if self.form.touch() && form::safe_area().1 == 0. { 22. } else { 10. })).child(card
+        div().w_full().px(relative(pad)).pb(px(if self.form.touch() && form::safe_area().bottom == 0. { 22. } else { 10. })).child(card
             .children(quoted.map(|q| {
                 h_flex().mx_1().gap_2().pl_2().pr_1().py_1().rounded_lg().bg(t.colors.muted.opacity(0.6)).text_xs().text_color(muted)
                     .child(sf("arrowshape.turn.up.left").with_size(px(15.)).text_color(accent))
@@ -2347,31 +2144,6 @@ impl Kojiro {
     }
 }
 
-/// The drawer gliding to its target: a critically damped spring (UIKit's feel) from where it was
-/// let go, at the speed it was thrown.
-#[derive(Clone, Copy)]
-struct Settle {
-    from: f32,
-    /// Drawer widths per second.
-    vel: f32,
-    at: std::time::Instant,
-}
-
-impl Settle {
-    /// Natural frequency: lands in about 0.3 s.
-    const OMEGA: f32 = 22.;
-
-    /// The position `t` seconds in, or `None` once it has landed.
-    fn at_time(&self, to: f32, t: f32) -> Option<f32> {
-        let d = self.from - to;
-        let decay = (-Self::OMEGA * t).exp();
-        let x = to + (d + (self.vel + Self::OMEGA * d) * t) * decay;
-        let v = (self.vel - Self::OMEGA * (self.vel + Self::OMEGA * d) * t) * decay;
-        // Landed: under a point from the target (0.002 of the drawer) and barely moving.
-        ((x - to).abs() > 0.002 || v.abs() > 0.05).then_some(x.clamp(0., 1.))
-    }
-}
-
 impl Render for Kojiro {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.preview_begin_frame();
@@ -2386,7 +2158,7 @@ impl Render for Kojiro {
             self.files_view.refresh(false, cx);
         }
         // Content stays clear of the status bar, notch and home indicator; the background fills them.
-        let (safe_top, safe_bottom, safe_left, safe_right) = form::safe_area();
+        let gpui_universal::form::Insets { top: safe_top, bottom: safe_bottom, left: safe_left, right: safe_right } = form::safe_area();
         v_flex()
             .size_full()
             .relative()
@@ -2574,7 +2346,7 @@ impl Render for Kojiro {
                     let screen = match self.screen {
                         // The conversation, the chat list sliding over it from the left.
                         form::Screen::Chat => {
-                            let (f, panel_w) = (self.drawer_now(window), width * 0.86);
+                            let (f, panel_w) = (self.drawer.position(window), width * self.drawer.width);
                             // The open list takes the screen: the prompt lets go (and the keyboard goes).
                             if f > 0. && self.input.focus_handle(cx).is_focused(window) {
                                 window.focus(&self.focus, cx);
@@ -2591,16 +2363,7 @@ impl Render for Kojiro {
                             // The swipe sees every pan first (capture), so the chat list inside the open
                             // drawer doesn't swallow the one that closes it; a horizontal drag, once it
                             // has the drawer, doesn't scroll what's under it.
-                            let me = cx.entity().downgrade();
-                            let swipes = canvas(|_, _, _| (), move |_, _, window, _| {
-                                window.on_mouse_event(move |e: &ScrollEvent, phase, _, cx| {
-                                    if phase == DispatchPhase::Capture
-                                        && me.update(cx, |v, cx| { v.on_swipe(e, width, cx); v.swipe.is_some() }).unwrap_or(false)
-                                    {
-                                        cx.stop_propagation();
-                                    }
-                                });
-                            }).absolute().size_0();
+                            let swipes = gpui_universal::touch::Drawer::capture(cx.entity().downgrade(), |v: &mut Kojiro| &mut v.drawer, width);
                             div().id("phone-chat").size_full().relative()
                                 .child(main)
                                 .children(drawer)
@@ -2732,16 +2495,15 @@ fn menus() -> Vec<Menu> {
 }
 
 /// Desktop entry: the platform gpui picks for this OS.
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+/// Reaches the kernel (starting it when none runs; in-process on mobile), then starts the app on
+/// this platform (gpui_universal's host: the desktop run loop, or UIKit on iOS).
 pub fn run() -> anyhow::Result<()> {
     connect()?;
-    launch(gpui_kit::application());
+    launch();
     Ok(())
 }
 
 /// Reaches the kernel (starting it when none runs; in-process on mobile) before any window.
-pub use form::set_safe_area;
-
 pub fn connect() -> anyhow::Result<()> {
     let l = RT.block_on(Link::connect())?;
     LINK.set(l).ok();
@@ -2750,7 +2512,7 @@ pub fn connect() -> anyhow::Result<()> {
 
 /// Shared startup for every platform: keymap, menus, theme, main window. Mobile entry points
 /// (`crate::mobile`) build the `Application` on their own platform and call this.
-pub fn launch(app: Application) {
+pub fn launch() {
     let start = |cx: &mut App| {
         gpui_kit::init(cx);
         cx.bind_keys([
@@ -2816,15 +2578,7 @@ pub fn launch(app: Application) {
         })).detach_and_log_err(cx);
         cx.activate(true);
     };
-    let app = app.with_assets(AppAssets);
-    // On iOS and Android the platform's run loop belongs to UIKit / the activity: `Platform::run`
-    // only registers the launch callback and returns, so `Application::run` would drop the app as
-    // soon as it launched (and the first async task would find it gone). The embedded handle keeps
-    // it for the life of the process.
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    std::mem::forget(app.run_embedded(start));
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    app.run(start);
+    gpui_universal::run("Kojiro", |app| app.with_assets(gpui_universal::icons::Assets(KitAssets)), start);
 }
 
 /// What went into a reply besides the conversation: referenced chats and documents, and the
@@ -2871,57 +2625,6 @@ fn refs_view(key: Uuid, refs: &[crate::store::Ref], cx: &mut Context<Kojiro>) ->
 
 /// A command's output, structured (`report::parse`): titles, key/value rows, real bars for shares
 /// and ratios, compact tables. Dense and high-contrast, like an IDE's panels.
-fn report_view(blocks: &[kojiro_commons::report::Block], cx: &mut Context<Kojiro>) -> AnyElement {
-    use kojiro_commons::report::Block;
-    let t = cx.theme().clone();
-    let mono = t.mono_font_family.clone();
-    let bar = |pct: f64| {
-        let hot = if pct >= 80. { t.colors.danger } else if pct >= 60. { t.colors.warning } else { t.colors.primary };
-        div().h(px(5.)).w_full().rounded_full().bg(t.colors.muted).overflow_hidden().child(div().h_full().w(relative((pct / 100.).clamp(0., 1.) as f32)).bg(hot))
-    };
-    v_flex()
-        .gap_1()
-        .children(blocks.iter().map(|b| match b {
-            Block::Title { level, text, detail } => h_flex()
-                .pt(px(if *level <= 2 { 6. } else { 4. }))
-                .gap_2()
-                .items_baseline()
-                .child(div().text_size(px(match level { 1 | 2 => 14.5, 3 => 13., _ => 12.5 })).font_weight(if *level <= 3 { FontWeight::BOLD } else { FontWeight::SEMIBOLD }).text_color(t.colors.foreground).child(text.clone()))
-                .when(!detail.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(t.colors.muted_foreground).child(detail.clone())))
-                .into_any_element(),
-            Block::Note(n) => div().text_size(px(11.5)).italic().text_color(t.colors.muted_foreground).child(n.clone()).into_any_element(),
-            Block::Rule => div().my_1().h(px(1.)).w_full().bg(t.colors.border).into_any_element(),
-            Block::Field { key, value, pct } => v_flex()
-                .gap_0p5()
-                .child(h_flex().gap_2().text_size(px(12.5))
-                    .child(div().w(px(120.)).flex_none().text_color(t.colors.muted_foreground).truncate().child(key.clone()))
-                    .child(div().flex_1().min_w_0().font_family(mono.clone()).text_color(t.colors.foreground).child(value.clone())))
-                .when_some(*pct, |d, p| d.child(div().pl(px(128.)).child(bar(p))))
-                .into_any_element(),
-            Block::Bar { label, pct, detail } => v_flex()
-                .gap_0p5()
-                .child(h_flex().gap_2().text_size(px(12.))
-                    .child(div().flex_1().min_w_0().truncate().text_color(t.colors.foreground).child(label.clone()))
-                    .when(!detail.is_empty(), |d| d.child(div().flex_none().font_family(mono.clone()).text_color(t.colors.muted_foreground).child(detail.clone())))
-                    .child(div().w(px(48.)).flex_none().text_right().font_family(mono.clone()).text_color(t.colors.foreground).child(format!("{pct:.1}%").replace(".0%", "%"))))
-                .child(bar(*pct))
-                .into_any_element(),
-            Block::Table { head, rows } => v_flex()
-                .my_0p5()
-                .rounded_md()
-                .border_1()
-                .border_color(t.colors.border)
-                .overflow_hidden()
-                .text_size(px(12.))
-                .child(h_flex().px_2().py_1().gap_2().bg(t.colors.muted).text_color(t.colors.muted_foreground)
-                    .children(head.iter().map(|h| div().flex_1().min_w_0().truncate().child(h.clone()))))
-                .children(rows.iter().map(|r| h_flex().px_2().py(px(3.)).gap_2().border_t_1().border_color(t.colors.border)
-                    .children(r.iter().map(|c| div().flex_1().min_w_0().truncate().font_family(mono.clone()).child(c.clone())))))
-                .into_any_element(),
-            Block::Text(s) => div().text_size(px(12.5)).text_color(t.colors.foreground.opacity(0.85)).child(s.clone()).into_any_element(),
-        }))
-        .into_any_element()
-}
 
 #[cfg(test)]
 mod step_place_tests {
@@ -2941,17 +2644,3 @@ mod step_place_tests {
     }
 }
 
-#[cfg(test)]
-mod settle_tests {
-    #[test]
-    fn spring_starts_at_the_finger_and_lands() {
-        let s = super::Settle { from: 0.4, vel: 3., at: std::time::Instant::now() };
-        // At release: the release point, moving at the throw's speed.
-        assert!((s.at_time(1., 0.).unwrap() - 0.4).abs() < 1e-6);
-        let dt = 1e-4;
-        assert!(((s.at_time(1., dt).unwrap() - 0.4) / dt - 3.).abs() < 0.05);
-        // Lands within half a second, and stays inside the track meanwhile.
-        assert!((0..50).filter_map(|i| s.at_time(1., i as f32 / 100.)).all(|x| (0. ..=1.).contains(&x)));
-        assert!(s.at_time(1., 0.6).is_none());
-    }
-}

@@ -24,10 +24,10 @@ Each [release](https://github.com/nv0skar/kojiro/releases/latest) has the app, u
 | Linux (x86-64) | `kojiro-app-x86_64-unknown-linux-gnu.deb` or `.AppImage` |
 | iOS | `kojiro-app-aarch64-apple-ios.ipa`: sign and install it yourself (Xcode, AltStore, Sideloadly) |
 
-To build it from source, use the workspace's own tool:
+To build it from source, use [gpui_universal](https://github.com/nv0skar/gpui_universal)'s `cargo universal` (`cargo install --git https://github.com/nv0skar/gpui_universal cargo-universal`):
 
 ```sh
-cargo xtask bundle --install    # Kojiro.app + .dmg (macOS), installed to /Applications
+cargo universal bundle --install    # Kojiro.app + .dmg (macOS), installed to /Applications
 ```
 
 On Linux the same command produces a `.deb` and an AppImage. The app bundle also ships `kojiro` and links it into `~/.local/bin`.

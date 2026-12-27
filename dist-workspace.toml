@@ -16,7 +16,7 @@ install-path = "CARGO_HOME"
 pr-run-mode = "upload"
 # One Rust cache, from setup_build.yml (as waveless): not dist's own on top of it.
 cache-builds = false
-# The app's bundles (`cargo xtask bundle`, `cargo xtask ios`), built beside dist's archives: the host
+# The app's bundles (`cargo universal bundle`, `cargo universal ios`), built beside dist's archives: the host
 # job puts every `artifacts-*` upload into the release.
 local-artifacts-jobs = ["./build-app"]
 # Build only what is released (the CLI), not the app beside it.
