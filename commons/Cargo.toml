@@ -1,6 +1,6 @@
 [package]
 name = "kojiro-commons"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "kojiro's core: the kernel and its IPC, storage, ACP / OpenAI / MCP clients, import and export, harness scanning, sync"
 homepage.workspace = true
