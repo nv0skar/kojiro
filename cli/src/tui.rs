@@ -144,6 +144,10 @@ struct App {
     open: Option<Uuid>,
     /// Thread lines hidden below the pane (0 follows the end).
     scroll: usize,
+    /// The thread's length at the last frame, and whose it was (keeps `scroll` on what's read
+    /// while a reply grows).
+    grown_len: usize,
+    grown_in: Option<Uuid>,
     input: String,
     edit: Option<(Edit, String)>,
     /// Passages from the knowledge folders go with the question (Ctrl-D in the composer).
@@ -227,6 +231,8 @@ impl App {
             filter: String::new(),
             open: None,
             scroll: 0,
+            grown_len: 0,
+            grown_in: None,
             input: String::new(),
             edit: None,
             marked: vec![],
@@ -1145,7 +1151,7 @@ impl App {
         let left = panel("Chats", meta, self.focus == Focus::List, list_w, h, list);
 
         let right_w = if self.full { w } else { w.saturating_sub(list_w + 1) };
-        let width = right_w.saturating_sub(3) as usize;
+        let width = right_w as usize;
         // The composer: a rounded box with the `>` prompt; above it what goes with the message,
         // under it the slash commands matching what is typed.
         let caret = if self.focus == Focus::Compose { "▏" } else { "" };
@@ -1211,7 +1217,12 @@ impl App {
         };
         if let Some(v) = scroll_to {
             self.scroll = v;
+        } else if self.scroll > 0 && self.grown_in == self.open {
+            // Scrolled up while a reply grows below: the offset is from the bottom, so it grows
+            // with it and the lines being read stay put.
+            self.scroll += lines.len().saturating_sub(self.grown_len);
         }
+        (self.grown_len, self.grown_in) = (lines.len(), self.open);
         let meta = self.opened().map(|c| {
             let folder = match (&c.folder, &c.source) {
                 (Some(f), Some(s)) => format!("{f} {} · ", file_name(s)),
@@ -1270,10 +1281,10 @@ impl App {
                 spans(r, None)
             }));
         }
-        let thread = element! { View(width: right_w, height: thread_h, flex_direction: FlexDirection::Column, overflow: Overflow::Hidden, padding_left: 1) { #(shown) } }.into_any();
+        let thread = element! { View(width: right_w, height: thread_h, flex_direction: FlexDirection::Column, overflow: Overflow::Hidden) { #(shown) } }.into_any();
         let border = if self.focus == Focus::Compose { t().accent } else { t().border };
         let compose = element! {
-            View(width: right_w, height: compose_h, border_style: BorderStyle::Round, border_color: border, flex_direction: FlexDirection::Column, padding_left: 1, overflow: Overflow::Hidden) {
+            View(width: right_w, height: compose_h, border_style: BorderStyle::Single, border_edges: Edges::Top | Edges::Bottom, border_color: border, flex_direction: FlexDirection::Column, overflow: Overflow::Hidden) {
                 #(boxed.into_iter().map(|r| spans(r, None)))
             }
         }
@@ -1527,9 +1538,7 @@ fn thread_lines_at(c: &Chat, live: Option<&Partial>, width: usize, thoughts: boo
         } else {
             if !m.thought.trim().is_empty() {
                 if thoughts {
-                    for th in m.thought.lines().filter(|l| !l.trim().is_empty()) {
-                        out.extend(textwrap::wrap(th, w).into_iter().map(|l| gutter("✻ ", t().dim, vec![Styled::new(l.into_owned(), t().dim).italic()])));
-                    }
+                    out.extend(thought_rows(m.thought.lines(), w));
                 } else {
                     let words = m.thought.split_whitespace().count();
                     out.push(gutter("✻ ", t().dim, vec![Styled::new(format!("Thought · {words} words "), t().dim).italic(), Styled::new("(⌘O to expand)", t().dim)]));
@@ -1551,9 +1560,7 @@ fn thread_lines_at(c: &Chat, live: Option<&Partial>, width: usize, thoughts: boo
     }
     if let Some(p) = live {
         let thought: Vec<&str> = p.thought.lines().filter(|l| !l.trim().is_empty()).collect();
-        for th in &thought[thought.len().saturating_sub(3)..] {
-            out.extend(textwrap::wrap(th, w).into_iter().map(|l| gutter("✻ ", t().dim, vec![Styled::new(l.into_owned(), t().dim).italic()])));
-        }
+        out.extend(thought_rows(thought[thought.len().saturating_sub(3)..].iter().copied(), w));
         out.extend(refs_line(&p.refs, w));
         out.extend(step_lines(&p.steps, &p.plan, w, thoughts));
         let mut first = true;
@@ -1567,6 +1574,16 @@ fn thread_lines_at(c: &Chat, live: Option<&Partial>, width: usize, thoughts: boo
         out.push(gutter(&format!("{} ", spinner()), t().warn, vec![Styled::new(format!("{verb}… "), t().warn), Styled::new(format!("({}s · esc to interrupt)", now().saturating_sub(p.started)), t().dim)]));
     }
     (out, at)
+}
+
+/// Reasoning, dim and italic, wrapped to `w`: `✻` on its first row only, the rest indented.
+fn thought_rows<'a>(lines: impl Iterator<Item = &'a str>, w: usize) -> Vec<Row> {
+    lines
+        .filter(|l| !l.trim().is_empty())
+        .flat_map(|l| textwrap::wrap(l, w).into_iter().map(|s| s.into_owned()).collect::<Vec<_>>())
+        .enumerate()
+        .map(|(i, l)| vec![Styled::new(if i == 0 { "✻ " } else { "  " }, t().dim), Styled::new(l, t().dim).italic()])
+        .collect()
 }
 
 /// `⎿ context: notes.pdf p.3 · Chat title`: what went into a reply besides the conversation.
@@ -1844,6 +1861,14 @@ fn Root(props: &RootProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoning_marks_only_its_first_row() {
+        let rows = thought_rows("first thought that wraps over several rows\n\nsecond".lines(), 12);
+        assert!(rows.len() > 2);
+        assert_eq!(rows[0][0].text, "✻ ");
+        assert!(rows[1..].iter().all(|r| r[0].text == "  "), "only the first row has the mark");
+    }
 
     fn app() -> App {
         let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));

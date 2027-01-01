@@ -35,7 +35,7 @@ pub fn render(src: &str, width: usize) -> Vec<Row> {
 
 fn render_uncached(src: &str, width: usize) -> Vec<Row> {
     let opts = Options::ENABLE_MATH | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
-    let mut r = Renderer::default();
+    let mut r = Renderer { width, ..Renderer::default() };
     let src = table_bars(&one_line_display(&kojiro_commons::io::dollar_math(src)));
     for ev in Parser::new_ext(&src, opts) {
         r.event(ev);
@@ -132,6 +132,10 @@ struct Renderer {
     code: (String, String),
     /// The open link's target: its text is clickable (OSC 8).
     link: Option<String>,
+    /// The width rows are wrapped to (tables are laid out to fit it).
+    width: usize,
+    /// The open table: its rows of cells (each cell's spans); the first row is the header.
+    table: Option<Vec<Vec<Row>>>,
 }
 
 impl Renderer {
@@ -145,6 +149,11 @@ impl Renderer {
     }
 
     fn text(&mut self, s: Styled) {
+        // Inside a table: into the current cell.
+        if let Some(cell) = self.table.as_mut().and_then(|t| t.last_mut()).and_then(|r| r.last_mut()) {
+            cell.push(s);
+            return;
+        }
         if self.spans.is_empty() && self.quote > 0 {
             self.spans.push(Styled::new("▍ ".repeat(self.quote), t().dim));
             self.hang = 2 * self.quote;
@@ -259,7 +268,21 @@ impl Renderer {
                 self.hang += 2 * depth + marker.chars().count();
                 self.text(Styled::new(marker, t().accent));
             }
-            Tag::TableCell => self.text(Styled::new("│ ", t().dim)),
+            Tag::Table(_) => {
+                self.flush();
+                self.blank();
+                self.table = Some(vec![]);
+            }
+            Tag::TableHead | Tag::TableRow => {
+                if let Some(t) = self.table.as_mut() {
+                    t.push(vec![]);
+                }
+            }
+            Tag::TableCell => {
+                if let Some(r) = self.table.as_mut().and_then(|t| t.last_mut()) {
+                    r.push(vec![]);
+                }
+            }
             Tag::Emphasis => self.styles.push(Style { italic: true, ..Style::default() }),
             Tag::Strong => self.styles.push(Style { bold: true, ..Style::default() }),
             Tag::Strikethrough => self.styles.push(Style { color: Some(t().dim), ..Style::default() }),
@@ -328,8 +351,15 @@ impl Renderer {
                     self.blank();
                 }
             }
-            TagEnd::Item | TagEnd::TableRow | TagEnd::TableHead => self.flush(),
-            TagEnd::Table => self.blank(),
+            TagEnd::Item => self.flush(),
+            TagEnd::Table => {
+                if let Some(rows) = self.table.take() {
+                    for row in table(rows, self.width) {
+                        self.lines.push((row, 0, true));
+                    }
+                }
+                self.blank();
+            }
             TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
                 self.styles.pop();
             }
@@ -357,6 +387,58 @@ impl Renderer {
 
 /// Wraps a row of spans at spaces, keeping each piece's style; continuation rows are indented by
 /// `hang`. Code is cut, not wrapped at words.
+/// A table laid out to `width`: columns as wide as their widest cell, the widest shrunk (cells
+/// cut with `…`) until the row fits; the header bold over a rule, columns split by `│`.
+fn table(rows: Vec<Vec<Row>>, width: usize) -> Vec<Row> {
+    let len = |cell: &Row| cell.iter().map(|s| s.text.chars().count()).sum::<usize>();
+    let n = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if n == 0 {
+        return vec![];
+    }
+    let mut cols: Vec<usize> = (0..n).map(|c| rows.iter().filter_map(|r| r.get(c)).map(len).max().unwrap_or(0).max(1)).collect();
+    let sep = 3 * (n - 1);
+    while cols.iter().sum::<usize>() + sep > width.max(n * 4 + sep) {
+        let (i, w) = cols.iter().copied().enumerate().max_by_key(|(_, w)| *w).unwrap_or((0, 0));
+        if w <= 3 {
+            break;
+        }
+        cols[i] = w - 1;
+    }
+    let mut out = vec![];
+    for (ri, r) in rows.iter().enumerate() {
+        let mut line: Row = vec![];
+        for (c, w) in cols.iter().enumerate() {
+            if c > 0 {
+                line.push(Styled::new(" │ ", t().dim));
+            }
+            let cell = r.get(c).cloned().unwrap_or_default();
+            let (mut used, mut cut) = (0usize, false);
+            for mut s in cell {
+                let room = w - used;
+                let k = s.text.chars().count();
+                if k > room {
+                    s.text = s.text.chars().take(room.saturating_sub(1)).collect::<String>() + "…";
+                    cut = true;
+                }
+                used += s.text.chars().count();
+                s.bold |= ri == 0;
+                line.push(s);
+                if cut {
+                    break;
+                }
+            }
+            if used < *w {
+                line.push(Styled::new(" ".repeat(w - used), t().fg));
+            }
+        }
+        out.push(line);
+        if ri == 0 && rows.len() > 1 {
+            out.push(vec![Styled::new(cols.iter().map(|w| "─".repeat(*w)).collect::<Vec<_>>().join("─┼─"), t().dim)]);
+        }
+    }
+    out
+}
+
 pub fn wrap_row(row: Row, width: usize, hang: usize, code: bool) -> Vec<Row> {
     let len = |s: &str| s.chars().count();
     if row.iter().map(|s| len(&s.text)).sum::<usize>() <= width {
@@ -738,6 +820,22 @@ mod tests {
 
     fn text(rows: &[Row]) -> Vec<String> {
         rows.iter().map(|r| r.iter().map(|s| s.text.as_str()).collect()).collect()
+    }
+
+    #[test]
+    fn tables_line_up_and_fit() {
+        let md = "| Model | Tokens | Share |\n|---|---|---|\n| claude-opus-5-5 | 21.4k | 5% |\n| small | 1k | 0.2% |\n";
+        let rows: Vec<String> = text(&render(md, 80)).into_iter().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(rows[1].contains("─┼─"), "{rows:?}");
+        // Every row has its column separators at the same places.
+        let bars = |l: &str| l.char_indices().filter(|(_, c)| *c == '│').map(|(i, _)| l[..i].chars().count()).collect::<Vec<_>>();
+        assert_eq!(bars(&rows[0]), bars(&rows[2]));
+        assert_eq!(bars(&rows[2]), bars(&rows[3]));
+        // Narrow: cells are cut, rows still fit.
+        for r in render(md, 24) {
+            assert!(r.iter().map(|s| s.text.chars().count()).sum::<usize>() <= 24);
+        }
     }
 
     #[test]
